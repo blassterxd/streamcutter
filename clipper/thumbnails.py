@@ -1,0 +1,1226 @@
+# -*- coding: utf-8 -*-
+"""Генерация ярких обложек (превью) 1280×720 для длинных видео.
+
+Вдохновлено популярными YouTube-превью: берём несколько кадров из видео,
+выбираем самый выразительный, автоматически обрезаем боковую панель чата
+(если она есть) и собираем обложку с огромным жирным заголовком в 1–3
+строки (толстая обводка, тень, 3D-глубина), стикером стримера и цветной
+рамкой. Плашки и подписи справа сверху не добавляются.
+"""
+from __future__ import annotations
+
+import math
+import random
+import subprocess
+import threading
+from pathlib import Path
+from typing import Callable, List, Optional, Sequence, Tuple
+
+from .config import ffmpeg_exe
+
+W, H = 1280, 720
+LogFn = Optional[Callable[[str, str], None]]
+
+_TITLE_FONT_FILES = ("seguibl.ttf", "impact.ttf", "seguisb.ttf", "arialbd.ttf", "arial.ttf")
+_UI_FONT_FILES = ("seguisb.ttf", "arialbd.ttf", "segoeui.ttf", "arial.ttf")
+
+_WHITE = (255, 255, 255, 255)
+_AMBER = (255, 211, 63, 255)
+_ORANGE = (255, 106, 0)
+_MAGENTA = (255, 46, 99)
+_PURPLE = (122, 59, 255)
+_CYAN = (48, 214, 255)
+_DARK = (10, 8, 16)
+_EXTRUDE = (54, 16, 42, 255)
+_BLACK = (12, 8, 18, 255)
+
+# Детерминированные позиции звёздочек-бликов (не зависят от кадра)
+_SPARKLES = (
+    (W - 96, 152, 24, _AMBER),
+    (W - 186, 104, 11, _WHITE),
+    (W - 62, 248, 13, _CYAN),
+    (62, 470, 17, _AMBER),
+    (W - 74, 430, 15, _WHITE),
+)
+
+
+def _rgba(color, alpha: int) -> Tuple[int, int, int, int]:
+    """Собирает RGBA из RGB/RGBA-константы и прозрачности."""
+    return (int(color[0]), int(color[1]), int(color[2]), int(alpha))
+
+
+def _log(log: LogFn, message: str, level: str = "debug") -> None:
+    if log:
+        try:
+            log(message, level)
+        except Exception:
+            pass
+
+
+def _find_font(names: Sequence[str]) -> str:
+    fonts_dir = Path(r"C:\Windows\Fonts")
+    for name in names:
+        p = fonts_dir / name
+        if p.is_file():
+            return str(p)
+    return "arial.ttf"
+
+
+def _wrap_text(draw, text: str, font, max_width: float) -> List[str]:
+    words = (text or "").split()
+    lines: List[str] = []
+    cur = ""
+    for word in words:
+        cand = (cur + " " + word).strip()
+        if not cur or draw.textlength(cand, font=font) <= max_width:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def _clean_thumb_title(title: str, channel: str = "") -> str:
+    """Убирает хвост «— Канал», внешние кавычки и лишние знаки на конце."""
+    text = (title or "").strip()
+    if not text:
+        return "Название"
+    ch = (channel or "").strip()
+    if ch:
+        low_ch = ch.casefold()
+        for sep in (" — ", " – ", " - ", " —", " –", " -"):
+            if sep in text:
+                head, tail = text.rsplit(sep, 1)
+                if tail.strip().casefold() == low_ch and head.strip():
+                    text = head.strip()
+                    break
+    # внешние кавычки-ёлочки/лапки убираем только по краям
+    while len(text) >= 2 and text[0] in "«\"'„“”" and text[-1] in "»\"'“”":
+        text = text[1:-1].strip()
+    text = text.strip(" .,;:—-")
+    return text or "Название"
+
+
+def _cover_headline(title: str, channel: str = "", max_chars: int = 62) -> str:
+    """Короткий и цельный заголовок для обложки: без хвоста канала, кавычек и обрывов слов."""
+    import re
+
+    text = _clean_thumb_title(title, channel)
+    text = re.sub(
+        r"^(?:История со стрима|Обсуждение на стриме|Реакция на видео|Новость со стрима)\s*[:—-]\s*",
+        "", text, flags=re.IGNORECASE,
+    ).strip()
+    if len(text) >= 2 and text[0] == "«" and "»" in text:
+        end = text.find("»")
+        inner = text[1:end].strip()
+        if end == len(text) - 1 or re.match(r"^\s*(?:—|–|-)\s*", text[end + 1:]):
+            text = inner
+    ch = (channel or "").strip()
+    if ch:
+        for sep in (" | ", " — ", " – ", " - "):
+            tail = sep + ch
+            if text.casefold().endswith(tail.casefold()):
+                text = text[: -len(tail)].strip()
+    text = text.strip(" .,;:—-")
+    if len(text) <= max_chars:
+        return text or "Название"
+    # режем по границе слова/клаузы, без многоточия посреди слова
+    cut = text[:max_chars]
+    for sep in (", ", " — ", " – ", " - ", ": "):
+        pos = cut.rfind(sep)
+        if pos >= int(max_chars * 0.55):
+            return cut[:pos].rstrip(" ,;:—-") or "Название"
+    pos = cut.rfind(" ")
+    return (cut[:pos].rstrip(" ,;:—-") if pos > 10 else cut) or "Название"
+
+
+def _is_plain_frame(img) -> bool:
+    """Почти пустой однотонный фон (тёмный браузер/рабочий стол) — нужен дизайн-фон."""
+    try:
+        import numpy as np
+        from PIL import ImageFilter
+
+        inner = img.crop((int(W * 0.06), int(H * 0.08), int(W * 0.72), int(H * 0.92)))
+        edge = np.asarray(inner.convert("L").filter(ImageFilter.FIND_EDGES), dtype=np.float32)
+        lum = np.asarray(inner.convert("L"), dtype=np.float32)
+        return float(edge.mean()) < 6.5 and float(lum.std()) < 24.0
+    except Exception:
+        return False
+
+
+def _brand_backdrop():
+    """Аккуратный тёмный градиент с мягкими акцентами для пустых экранов стрима."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    grad = Image.new("RGB", (1, H))
+    gd = ImageDraw.Draw(grad)
+    top = (24, 31, 64)
+    bottom = (11, 12, 26)
+    for y in range(H):
+        t = y / max(1, H - 1)
+        gd.point(
+            (0, y),
+            fill=(
+                int(top[0] + (bottom[0] - top[0]) * t),
+                int(top[1] + (bottom[1] - top[1]) * t),
+                int(top[2] + (bottom[2] - top[2]) * t),
+            ),
+        )
+    base = grad.resize((W, H)).convert("RGBA")
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(glow)
+    d.ellipse([W - 560, -230, W + 190, 520], fill=_rgba(_ORANGE, 85))
+    d.ellipse([-260, H - 520, 420, H + 180], fill=_rgba(_PURPLE, 95))
+    d.ellipse([W * 0.34, -320, W * 0.72, 260], fill=_rgba(_CYAN, 45))
+    glow = glow.filter(ImageFilter.GaussianBlur(95))
+    base.alpha_composite(glow)
+    return base.convert("RGB")
+
+
+def _format_duration(duration_sec: float, minutes: float = 0.0) -> str:
+    dur = float(duration_sec or 0.0)
+    if dur >= 60.0:
+        total = int(round(dur))
+        h, rem = divmod(total, 3600)
+        m, s = divmod(rem, 60)
+        if h:
+            return f"{h}:{m:02d}:{s:02d}"
+        return f"{m}:{s:02d}"
+    if dur > 0.0:
+        return f"{int(round(dur))} сек"
+    if minutes and minutes >= 1:
+        return f"{int(round(minutes))} мин"
+    return ""
+
+
+def _fit_title(
+    draw,
+    title: str,
+    font_path: str,
+    max_width: float,
+    max_height: float,
+):
+    """Подбирает максимальный кегль, чтобы заголовок занял 1–3 строки."""
+    from PIL import ImageFont
+
+    best = None
+    for size in range(200, 62, -4):
+        font = ImageFont.truetype(font_path, size)
+        lines = _wrap_text(draw, title, font, max_width)
+        if len(lines) > 3:
+            continue
+        line_step = int(round(size * 1.04))
+        if line_step * len(lines) > max_height:
+            continue
+        if any(draw.textlength(line, font=font) > max_width for line in lines):
+            continue
+        best = (font, lines, line_step, size)
+        break
+    if best is not None:
+        return best
+
+    font = ImageFont.truetype(font_path, 64)
+    lines = _wrap_text(draw, title, font, max_width)[:3]
+    if len(lines) == 3:
+        last = lines[-1]
+        while draw.textlength(last + "…", font=font) > max_width and len(last) > 1:
+            last = last[:-1]
+        lines[-1] = last.rstrip(" .,;:—-") + "…"
+    return font, lines, 68, 64
+
+
+def _extract_frame(video_path, out_frame: Path, at_sec: float) -> bool:
+    ffmpeg = ffmpeg_exe()
+    if not ffmpeg:
+        return False
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg, "-y", "-v", "error", "-ss", f"{max(0.0, float(at_sec)):.2f}",
+                "-i", str(video_path), "-frames:v", "1",
+                "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}",
+                "-q:v", "2", str(out_frame),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    return proc.returncode == 0 and out_frame.is_file()
+
+
+def _detect_chat_region(img) -> Optional[Tuple[str, float]]:
+    """Ищет плотную боковую панель чата у левого/правого края.
+
+    Возвращает (сторона, доля ширины) — например («left», 0.35), если у стрима
+    широкая панель чата/Telegram. Простое сравнение полос 16% не срабатывает,
+    когда панель шире 20% или внутри неё несколько колонок.
+    """
+    try:
+        import numpy as np
+        from PIL import ImageFilter
+
+        gray = img.convert("L").filter(ImageFilter.FIND_EDGES)
+        prof = np.asarray(gray, dtype=np.float32).mean(axis=0)
+        lum_img = np.asarray(img.convert("L"), dtype=np.float32)
+        rgb = np.asarray(img.convert("RGB"), dtype=np.float32)
+        lum_prof = lum_img.mean(axis=0)
+        dark_prof = (lum_img < 85).mean(axis=0)
+        white_prof = ((lum_img > 175) & ((rgb.max(axis=2) - rgb.min(axis=2)) < 55)).mean(axis=0)
+
+        win = max(5, int(W * 0.012))
+        kernel = np.ones(win, dtype=np.float32) / win
+        prof = np.convolve(prof, kernel, mode="same")
+        lum_s = np.convolve(lum_prof, kernel, mode="same")
+        dark_s = np.convolve(dark_prof, kernel, mode="same")
+        white_s = np.convolve(white_prof, kernel, mode="same")
+
+        def scan_wide(profile) -> Optional[float]:
+            head = float(profile[: int(W * 0.08)].mean())
+            if head < 10.0:
+                return None
+            seg_w = int(W * 0.055)
+            start = int(W * 0.085)
+            end = int(W * 0.40)
+            for x in range(start, end):
+                seg = profile[x:x + seg_w]
+                if len(seg) < seg_w:
+                    break
+                seg_mean = float(seg.mean())
+                prev = float(profile[max(0, x - int(W * 0.085)):x].mean())
+                if prev >= 10.0 and seg_mean <= max(2.6, prev * 0.48):
+                    nxt = profile[x + seg_w:x + 2 * seg_w]
+                    if len(nxt) == seg_w and float(nxt.mean()) > seg_mean * 1.7 + 2.0:
+                        continue
+                    frac = x / float(W)
+                    if 0.085 <= frac <= 0.42:
+                        return frac
+                    break
+            return None
+
+        def scan_dark_strip(p_lum, p_dark, p_edge, p_white) -> Optional[float]:
+            """Узкая тёмная колонка чата поверх яркой страницы/картинки."""
+            outer = slice(0, int(W * 0.08))
+            outer_lum = float(p_lum[outer].mean())
+            outer_dark = float(p_dark[outer].mean())
+            outer_edge = float(p_edge[outer].mean())
+            outer_white = float(p_white[outer].mean())
+            if outer_lum > 98.0 or outer_dark < 0.74 or outer_edge < 13.0 or outer_white < 0.012:
+                return None
+            seg_w = int(W * 0.025)
+            start = int(W * 0.055)
+            end = int(W * 0.21)
+            for x in range(start, end, max(1, int(W * 0.004))):
+                sd = float(p_dark[x:x + seg_w].mean())
+                sl = float(p_lum[x:x + seg_w].mean())
+                if sd < outer_dark - 0.12 and sl > outer_lum * 1.22:
+                    frac = x / float(W)
+                    if 0.055 <= frac <= 0.22:
+                        return frac
+                    break
+            return None
+
+        candidates = []
+        for side, rev in (("left", False), ("right", True)):
+            edge_prof = prof[::-1] if rev else prof
+            lprof = lum_s[::-1] if rev else lum_s
+            dprof = dark_s[::-1] if rev else dark_s
+            wprof = white_s[::-1] if rev else white_s
+            wide = scan_wide(edge_prof)
+            if wide is not None:
+                candidates.append((wide, side))
+            dark = scan_dark_strip(lprof, dprof, edge_prof, wprof)
+            if dark is not None:
+                candidates.append((dark, side))
+        if not candidates:
+            return None
+        # приоритет — более широкая найденная панель (например, чат + Telegram 35%)
+        candidates.sort(key=lambda item: -item[0])
+        frac, side = candidates[0]
+        return side, float(frac)
+    except Exception:
+        return None
+
+
+def _detect_chat_side(img) -> Optional[str]:
+    region = _detect_chat_region(img)
+    return region[0] if region else None
+
+
+def _prepare_frame(img, chat_side):
+    """Обрезает колонку чата (если найдена), слегка зумит и приводит к 16:9."""
+    from PIL import Image
+
+    side = None
+    frac = 0.0
+    if isinstance(chat_side, (tuple, list)) and len(chat_side) == 2:
+        side, frac = chat_side[0], float(chat_side[1] or 0.0)
+    elif chat_side in ("left", "right"):
+        side, frac = chat_side, 0.16
+
+    frac = max(0.08, min(0.42, frac + 0.035))
+    if side == "right":
+        box = (0, 0, max(1, W - int(round(W * frac))), H)
+    elif side == "left":
+        box = (min(W - 1, int(round(W * frac))), 0, W, H)
+    else:
+        # лёгкий центральный зум, чтобы в кадре не было пустых полей
+        box = (int(W * 0.03), int(H * 0.03), W - int(W * 0.03), H - int(H * 0.03))
+    crop = img.crop(box)
+    cw, ch = crop.size
+    if cw <= 0 or ch <= 0:
+        return img.resize((W, H))
+    scale = max(W / cw, H / ch)
+    nw, nh = int(round(cw * scale)), int(round(ch * scale))
+    crop = crop.resize((nw, nh), Image.LANCZOS)
+    x0 = max(0, (nw - W) // 2)
+    y0 = max(0, (nh - H) // 2)
+    return crop.crop((x0, y0, x0 + W, y0 + H))
+
+
+def _interest_score(img) -> float:
+    """Оценка выразительности кадра: насыщенность, контраст, детализация."""
+    from PIL import ImageFilter, ImageStat
+
+    sat = float(ImageStat.Stat(img.convert("HSV")).mean[1])
+    lum = img.convert("L")
+    st = ImageStat.Stat(lum)
+    mean_l, contrast = float(st.mean[0]), float(st.stddev[0])
+    edges = float(ImageStat.Stat(lum.filter(ImageFilter.FIND_EDGES)).mean[0])
+    score = sat * 0.42 + contrast * 0.9 + min(edges, 40.0) * 1.1
+    if mean_l < 24:
+        score *= 0.55
+    elif mean_l > 238:
+        score *= 0.65
+    return score
+
+
+_CASCADE = None
+_CASCADE_FAILED = False
+_REMBG_SESSION = None
+_REMBG_FAILED = False
+_REMBG_LOCK = threading.Lock()
+
+
+def _get_face_cascade():
+    global _CASCADE, _CASCADE_FAILED
+    if _CASCADE is not None:
+        return _CASCADE
+    if _CASCADE_FAILED:
+        return None
+    try:
+        import cv2
+        path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        cascade = cv2.CascadeClassifier(path)
+        if cascade is None or cascade.empty():
+            _CASCADE_FAILED = True
+            return None
+        _CASCADE = cascade
+        return cascade
+    except Exception:
+        _CASCADE_FAILED = True
+        return None
+
+
+def _get_rembg_session():
+    global _REMBG_SESSION, _REMBG_FAILED
+    if _REMBG_SESSION is not None:
+        return _REMBG_SESSION
+    if _REMBG_FAILED:
+        return None
+    with _REMBG_LOCK:
+        if _REMBG_SESSION is not None:
+            return _REMBG_SESSION
+        if _REMBG_FAILED:
+            return None
+        try:
+            from rembg import new_session
+            _REMBG_SESSION = new_session("u2netp")
+            return _REMBG_SESSION
+        except Exception:
+            _REMBG_FAILED = True
+            return None
+
+
+def _pick_corner_face(img):
+    """Ищет лицо стримера в угловой веб-камере (не лица из игры в центре)."""
+    cascade = _get_face_cascade()
+    if cascade is None:
+        return None
+    try:
+        import cv2
+        import numpy as np
+        arr = np.asarray(img.convert("RGB"))[:, :, ::-1]
+        gray = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+        h_img, w_img = gray.shape[:2]
+        faces = cascade.detectMultiScale(
+            gray, scaleFactor=1.1, minNeighbors=4,
+            minSize=(28, 28), maxSize=(230, 230),
+        )
+    except Exception:
+        return None
+    best = None
+    for face in faces:
+        x, y, w, h = [int(v) for v in face]
+        if w < 24 or h < 24:
+            continue
+        cx, cy = x + w / 2.0, y + h / 2.0
+        side_dist = min(cx, w_img - cx) / float(w_img)
+        vert_dist = min(cy, h_img - cy) / float(h_img)
+        # Вебкамера обычно у бокового края: лицо может быть и не в самом углу
+        # (например, справа на высоте 40% кадра), но не в центре игрового экрана.
+        if side_dist > 0.30 or vert_dist > 0.55:
+            continue
+        score = side_dist * 1.4 + vert_dist - 0.03 * w
+        if best is None or score < best[0]:
+            best = (score, x, y, w, h)
+    return None if best is None else best[1:]
+
+
+def _detect_alert_overlay(img) -> dict:
+    """Ищет яркую цветную плашку донат-алерта в верхней части кадра.
+
+    Возвращает {"score": 0..1, "boxes": [...]}; эвристика намеренно мягкая:
+    окончательное решение принимает скоринг кадров (штраф, а не жёсткий бан).
+    """
+    try:
+        import cv2  # type: ignore
+        import numpy as np  # type: ignore
+    except Exception:  # noqa: BLE001
+        return {"score": 0.0, "boxes": []}
+    try:
+        arr = np.asarray(img.convert("RGB"))
+        h0, w0 = arr.shape[:2]
+        if w0 <= 0 or h0 <= 0:
+            return {"score": 0.0, "boxes": []}
+        max_w = 360
+        if w0 > max_w:
+            nh = max(1, int(round(h0 * max_w / float(w0))))
+            arr = cv2.resize(arr, (max_w, nh), interpolation=cv2.INTER_AREA)
+        h, w = arr.shape[:2]
+        hsv = cv2.cvtColor(arr, cv2.COLOR_RGB2HSV)
+        mask = ((hsv[:, :, 1] >= 105) & (hsv[:, :, 2] >= 185)).astype("uint8") * 255
+        # Верхние 78% кадра: там обычно живут алерты; нижнюю треть не трогаем.
+        mask[int(h * 0.78):, :] = 0
+        kernel = np.ones((3, 3), np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 3), np.uint8))
+        n, _labels, stats, _centroids = cv2.connectedComponentsWithStats(mask, 8)
+        region_area = float(w * h * 0.78)
+        boxes: List[dict] = []
+        score = 0.0
+        for x, y, bw, bh, area in stats[1:]:
+            if area < region_area * 0.0035 or area > region_area * 0.30:
+                continue
+            fill = float(area) / float(max(1, bw * bh))
+            if fill < 0.45:
+                continue
+            if bw < w * 0.035 or bh < h * 0.02:
+                continue
+            if bh > h * 0.55:
+                continue
+            aspect = float(bw) / float(max(1, bh))
+            if aspect < 0.7 or aspect > 14.0:
+                continue
+            # Плашка донат-алерта обычно вытянута по горизонтали и лежит в верхней половине.
+            y_bonus = 0.08 if y <= h * 0.45 else 0.0
+            part = 0.18 + fill * 0.32 + min(0.30, (float(area) / region_area) * 4.0) + y_bonus
+            score = min(1.0, score + part)
+            boxes.append({
+                "x": int(x), "y": int(y), "w": int(bw), "h": int(bh),
+                "nx": round(float(x) / max(1, w), 4),
+                "ny": round(float(y) / max(1, h), 4),
+                "nw": round(float(bw) / max(1, w), 4),
+                "nh": round(float(bh) / max(1, h), 4),
+                "score": round(float(part), 3),
+            })
+        return {"score": round(float(score), 3), "boxes": boxes}
+    except Exception:  # noqa: BLE001
+        return {"score": 0.0, "boxes": []}
+
+
+def _remove_alert_overlay(img, detection: dict):
+    """Закрашивает/восстанавливает найденные плашки донат-алертов (inpaint)."""
+    if not detection or not detection.get("boxes"):
+        return img
+    try:
+        from PIL import Image, ImageFilter
+        w, h = img.size
+        boxes = []
+        for b in detection.get("boxes") or []:
+            if "nx" in b:
+                x = int(round(float(b["nx"]) * w))
+                y = int(round(float(b["ny"]) * h))
+                bw = int(round(float(b["nw"]) * w))
+                bh = int(round(float(b["nh"]) * h))
+            else:
+                # Старый формат: координаты в уменьшенном кадре шириной 360.
+                scale = w / 360.0
+                x, y = int(float(b["x"]) * scale), int(float(b["y"]) * scale)
+                bw, bh = int(float(b["w"]) * scale), int(float(b["h"]) * scale)
+            pad_x = max(4, w // 160)
+            pad_y = max(4, h // 120)
+            boxes.append((max(0, x - pad_x), max(0, y - pad_y),
+                          min(w, x + bw + pad_x), min(h, y + bh + pad_y)))
+        if not boxes:
+            return img
+        try:
+            import cv2  # type: ignore
+            import numpy as np  # type: ignore
+            arr = np.asarray(img.convert("RGB")).copy()
+            mask = np.zeros((h, w), dtype="uint8")
+            for x1, y1, x2, y2 in boxes:
+                mask[y1:y2, x1:x2] = 255
+            # Расширяем маску, чтобы захватить обводку/тень плашки.
+            mask = cv2.dilate(mask, np.ones((7, 7), np.uint8), iterations=1)
+            bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+            fixed = cv2.inpaint(bgr, mask, 7, cv2.INPAINT_TELEA)
+            return Image.fromarray(cv2.cvtColor(fixed, cv2.COLOR_BGR2RGB))
+        except Exception:  # noqa: BLE001
+            # Запасной вариант без OpenCV: размытие области плашки.
+            out = img.convert("RGB").copy()
+            for x1, y1, x2, y2 in boxes:
+                region = out.crop((x1, y1, x2, y2)).filter(ImageFilter.GaussianBlur(12))
+                out.paste(region, (x1, y1))
+            return out
+    except Exception:  # noqa: BLE001
+        return img
+
+
+def _trim_alert_banners(crop):
+    """Срезает сверху/снизу плашки донатов с белым текстом на тёмной полосе.
+
+    Возвращает (новый_кроп, dx0, dy0, dx1, dy1). Нужно до rembg, иначе модель
+    иногда включает тёмную полосу с надписью в маску человека.
+    """
+    try:
+        import numpy as np
+
+        arr = np.asarray(crop.convert("RGB"), dtype=np.float32)
+        lum = arr.mean(axis=2)
+        mx, mn = arr.max(axis=2), arr.min(axis=2)
+        white = ((lum > 185) & ((mx - mn) < 55)).sum(axis=1)
+        dark = (lum < 75).mean(axis=1)
+        h, w = lum.shape
+        if h < 70 or w < 70:
+            return crop, 0, 0, 0, 0
+
+        def bands(a, b):
+            hits = [y for y in range(a, b) if white[y] >= max(3, int(w * 0.012)) and dark[y] >= 0.35]
+            result = []
+            cur = []
+            for y in hits:
+                if cur and y - cur[-1] > 4:
+                    result.append(cur)
+                    cur = []
+                cur.append(y)
+            if cur:
+                result.append(cur)
+            return [group for group in result if len(group) >= 4 and max(white[y] for y in group) >= 6]
+
+        trim_top = 0
+        top_groups = bands(0, max(1, int(h * 0.12)))
+        if top_groups:
+            trim_top = min(int(h * 0.18), top_groups[0][-1] + 5)
+        trim_bottom = 0
+        bottom_groups = bands(int(h * 0.74), h)
+        if bottom_groups:
+            trim_bottom = min(int(h * 0.26), h - (bottom_groups[-1][0] - 5))
+        if trim_top + trim_bottom > int(h * 0.55):
+            return crop, 0, 0, 0, 0
+        if trim_top <= 0 and trim_bottom <= 0:
+            return crop, 0, 0, 0, 0
+        new_crop = crop.crop((0, trim_top, w, h - trim_bottom))
+        if new_crop.height < int(h * 0.4):
+            return crop, 0, 0, 0, 0
+        return new_crop, 0, trim_top, 0, trim_bottom
+    except Exception:
+        return crop, 0, 0, 0, 0
+
+
+def _extract_streamer_cutout(img, log: LogFn = None):
+    """Вырезает стримера из веб-камеры (rembg u2netp). None — если не получилось."""
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return None
+    face = _pick_corner_face(img)
+    if not face:
+        return None
+    session = _get_rembg_session()
+    if session is None:
+        return None
+    x, y, w, h = face
+    x0 = max(0, int(x - w * 1.55))
+    x1 = min(W, int(x + w + w * 2.05))
+    y0 = max(0, int(y - h * 1.15))
+    y1 = min(H, int(y + h + h * 2.45))
+    crop = img.convert("RGB").crop((x0, y0, x1, y1))
+    crop, dx0, dy0, dx1, dy1 = _trim_alert_banners(crop)
+    x0 += dx0
+    y0 += dy0
+    x1 -= dx1
+    y1 -= dy1
+    try:
+        from rembg import remove
+        with _REMBG_LOCK:
+            cut = remove(crop, session=session, post_process_mask=True)
+    except Exception as e:  # noqa: BLE001
+        _log(log, f"Превью: не удалось вырезать стримера ({e})", "debug")
+        return None
+    if cut is None:
+        return None
+    try:
+        rgba = np.array(cut.convert("RGBA"))
+        alpha = rgba[:, :, 3]
+        mask = (alpha > 25).astype(np.uint8)
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+        if n > 2:
+            # Оставляем ТОЛЬКО компоненту с лицом стримера: отключаем отдельные
+            # плашки донатов/алертов, которые иначе приклеивались к стикеру.
+            fcx = int(round((x + w / 2.0) - x0))
+            fcy = int(round((y + h / 2.0) - y0))
+            fcx = max(0, min(labels.shape[1] - 1, fcx))
+            fcy = max(0, min(labels.shape[0] - 1, fcy))
+            main = int(labels[fcy, fcx])
+            if main <= 0 or int(stats[main, cv2.CC_STAT_AREA]) < 60:
+                areas = stats[1:, cv2.CC_STAT_AREA]
+                main = 1 + int(np.argmax(areas))
+            keep = labels == main
+            rgba[:, :, 3] = np.where(keep, alpha, 0).astype(np.uint8)
+            cut = Image.fromarray(rgba, "RGBA")
+            from PIL import ImageFilter
+            sm = cut.getchannel("A").filter(ImageFilter.GaussianBlur(1.15))
+            cut.putalpha(sm)
+    except Exception:
+        pass
+    bbox = cut.getbbox()
+    if not bbox:
+        return None
+    cut = cut.crop(bbox)
+    if cut.width < 24 or cut.height < 24:
+        return None
+    return cut, (x0, y0, x1, y1)
+
+
+def _cover_webcam(img, rect):
+    """Прячет исходную веб-камеру: размывает и затемняет весь угол целиком."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    x0, y0, x1, y1 = [int(v) for v in rect]
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    if cx < W / 2.0:
+        x0, x1 = 0, min(W, max(x1 + 95, 360))
+    else:
+        x0, x1 = max(0, min(x0 - 95, W - 360)), W
+    if cy < H / 2.0:
+        y0, y1 = 0, min(H, max(y1 + 45, 290))
+    else:
+        y0, y1 = max(0, min(y0 - 45, H - 290)), H
+    w, h = x1 - x0, y1 - y0
+    if w < 60 or h < 60:
+        return img
+    patch = img.convert("RGBA").filter(ImageFilter.GaussianBlur(34)).crop((x0, y0, x1, y1))
+    dark = Image.new("RGBA", (w, h), (10, 8, 18, 135))
+    patch.alpha_composite(dark)
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=30, fill=255)
+    base = img.convert("RGBA").copy()
+    base.paste(patch, (x0, y0), mask)
+    return base.convert("RGB")
+
+
+def _make_streamer_sticker(cutout, accent=_AMBER, max_height: float = 400.0, max_width: float = 360.0):
+    """Стикер как на YouTube-превью: белая обводка, цветное свечение, тень, наклон."""
+    from PIL import Image, ImageFilter
+
+    w, h = cutout.size
+    scale = min(float(max_height) / max(1, h), float(max_width) / max(1, w))
+    scale = max(0.30, scale)
+    nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    cut = cutout.resize((nw, nh), Image.LANCZOS)
+    pad = 30
+    cw, ch = nw + pad * 2, nh + pad * 2
+    alpha = cut.getchannel("A")
+    a_full = Image.new("L", (cw, ch), 0)
+    a_full.paste(alpha, (pad, pad))
+
+    # чуть сглаживаем маску перед обводкой — край стикера не «рваный»
+    smooth_mask = a_full.filter(ImageFilter.GaussianBlur(1.3)).point(lambda p: 255 if p > 40 else 0)
+    border_mask = smooth_mask.filter(ImageFilter.MaxFilter(17)).filter(ImageFilter.GaussianBlur(0.7))
+    shadow_mask = Image.new("L", (cw, ch), 0)
+    shadow_mask.paste(border_mask, (8, 12))
+    shadow_mask = shadow_mask.filter(ImageFilter.GaussianBlur(9))
+
+    canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    shadow = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    shadow.putalpha(shadow_mask.point(lambda p: int(p * 0.68)))
+    canvas.alpha_composite(shadow)
+
+    glow_mask = a_full.filter(ImageFilter.MaxFilter(35)).filter(ImageFilter.GaussianBlur(13))
+    glow = Image.new("RGBA", (cw, ch), _rgba(accent, 0))
+    glow.putalpha(glow_mask.point(lambda p: int(min(255, p * 0.9))))
+    canvas.alpha_composite(glow)
+
+    border = Image.new("RGBA", (cw, ch), (255, 255, 255, 0))
+    border.putalpha(border_mask)
+    canvas.alpha_composite(border)
+    canvas.alpha_composite(cut, (pad, pad))
+    return canvas.rotate(-3.5, resample=Image.BICUBIC, expand=True)
+
+
+def _render_emoji(emoji: str, size: int = 80, angle: float = 0.0):
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+    path = Path(r"C:\Windows\Fonts\seguiemj.ttf")
+    if not path.is_file():
+        return None
+    try:
+        font = ImageFont.truetype(str(path), size)
+        layer = Image.new("RGBA", (size * 2, size * 2), (0, 0, 0, 0))
+        d = ImageDraw.Draw(layer)
+        d.text((size // 2, size // 2), emoji, font=font, embedded_color=True)
+        bbox = layer.getbbox()
+        if not bbox:
+            return None
+        layer = layer.crop(bbox)
+        pad = 14
+        out = Image.new("RGBA", (layer.width + pad * 2, layer.height + pad * 2), (0, 0, 0, 0))
+        alpha = layer.getchannel("A")
+        outline_mask = Image.new("L", out.size, 0)
+        outline_mask.paste(alpha.filter(ImageFilter.MaxFilter(7)), (pad - 3, pad - 3))
+        outline = Image.new("RGBA", out.size, (255, 255, 255, 0))
+        outline.putalpha(outline_mask)
+        out.alpha_composite(outline)
+        out.alpha_composite(layer, (pad, pad))
+        if abs(angle) > 0.1:
+            out = out.rotate(angle, expand=True, resample=Image.BICUBIC)
+        return out
+    except Exception:
+        return None
+
+
+def _draw_rec_badge(img) -> None:
+    from PIL import Image, ImageDraw, ImageFont
+
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+    font = ImageFont.truetype(_find_font(_UI_FONT_FILES), 24)
+    bx, by, bw, bh = 28, 28, 112, 46
+    d.rounded_rectangle([bx + 4, by + 5, bx + bw + 4, by + bh + 5], radius=bh // 2, fill=(0, 0, 0, 155))
+    d.rounded_rectangle(
+        [bx, by, bx + bw, by + bh], radius=bh // 2,
+        fill=(205, 26, 38, 242), outline=(255, 255, 255, 230), width=2,
+    )
+    d.ellipse([bx + 17, by + bh // 2 - 8, bx + 33, by + bh // 2 + 8], fill=(255, 255, 255, 255))
+    d.text((bx + 44, by + 10), "REC", font=font, fill=(255, 255, 255, 255))
+    _paste_rgba(img, overlay, 0, 0)
+
+
+def _draw_emojis(img, title: str) -> None:
+    sets = (
+        ("🔥", "😂"), ("😱", "🔥"), ("💀", "😂"),
+        ("🤯", "🔥"), ("😎", "🔥"), ("😂", "💯"),
+    )
+    pair = sets[sum(ord(c) for c in (title or "")) % len(sets)]
+    specs = (
+        (pair[0], 80, 40, 92, -8.0),
+        (pair[1], 66, 126, 90, 10.0),
+    )
+    for emoji, size, x, y, angle in specs:
+        layer = _render_emoji(emoji, size, angle)
+        if layer is not None:
+            _paste_rgba(img, layer, x, y)
+
+
+def _draw_arrow(img, x0: float, y0: float, x1: float, y1: float, color=_AMBER) -> None:
+    from PIL import Image, ImageDraw
+
+    dx, dy = x1 - x0, y1 - y0
+    length = math.hypot(dx, dy) or 1.0
+    ux, uy = dx / length, dy / length
+    px, py = -uy, ux
+    w, head, hw = 15.0, 42.0, 34.0
+    bx, by = x1 - ux * head, y1 - uy * head
+    pts = [
+        (x0 + px * w, y0 + py * w), (bx + px * w, by + py * w),
+        (bx + px * hw, by + py * hw), (x1, y1),
+        (bx - px * hw, by - py * hw), (bx - px * w, by - py * w),
+        (x0 - px * w, y0 - py * w),
+    ]
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+    d.polygon([(x + 6, y + 7) for x, y in pts], fill=(0, 0, 0, 170))
+    d.polygon(pts, fill=_rgba(color, 255))
+    d.line(pts + [pts[0]], fill=(15, 10, 18, 255), width=5, joint="curve")
+    _paste_rgba(img, overlay, 0, 0)
+
+
+def _candidate_times(duration_sec: float, at_sec: Optional[float]) -> List[float]:
+    if at_sec is not None and float(at_sec) > 0:
+        return [float(at_sec)]
+    dur = float(duration_sec or 0.0)
+    if dur <= 0:
+        return [1.5]
+    if dur <= 2.5:
+        return [max(0.1, dur * 0.5)]
+    out: List[float] = []
+    for frac in (0.10, 0.28, 0.46, 0.64, 0.82):
+        t = dur * frac
+        t = max(0.6, min(dur - 0.4, t))
+        if all(abs(t - x) > 1.0 for x in out):
+            out.append(round(t, 2))
+    return out
+
+
+def _paste_rgba(base, layer, x: int, y: int) -> None:
+    """Накладывает RGBA-слой на base с обрезкой по границам (x, y могут быть < 0)."""
+    x, y = int(round(x)), int(round(y))
+    sx, sy = max(0, -x), max(0, -y)
+    if sx >= layer.width or sy >= layer.height:
+        return
+    ex = min(layer.width, base.width - x)
+    ey = min(layer.height, base.height - y)
+    if ex <= sx or ey <= sy:
+        return
+    crop = layer.crop((sx, sy, ex, ey))
+    base.alpha_composite(crop, (max(0, x), max(0, y)))
+
+
+def _render_line_layer(
+    text: str,
+    font,
+    fill: Tuple[int, int, int, int],
+    stroke: int,
+    depth: int,
+    angle: float = 0.0,
+    tail: Optional[Tuple[str, str, Tuple[int, int, int, int]]] = None,
+):
+    """Рисует строку с тенью, 3D-глубиной, толстой обводкой и поворотом."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    probe = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+    bbox = probe.textbbox((0, 0), text, font=font, stroke_width=stroke)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    pad = stroke + depth + 40
+    layer_size = (tw + pad * 2 + 24, th + pad * 2 + 24)
+    ox = pad - bbox[0]
+    oy = pad - bbox[1]
+
+    shadow = Image.new("RGBA", layer_size, (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow)
+    sd.text(
+        (ox + max(5, stroke // 2), oy + max(9, int(stroke * 0.9))), text, font=font,
+        fill=(0, 0, 0, 190), stroke_width=stroke, stroke_fill=(0, 0, 0, 190),
+    )
+    layer = shadow.filter(ImageFilter.GaussianBlur(max(3, stroke // 2)))
+    d = ImageDraw.Draw(layer)
+
+    for k in range(depth, 0, -1):
+        d.text(
+            (ox + k * 0.45, oy + k), text, font=font,
+            fill=_EXTRUDE, stroke_width=stroke, stroke_fill=_EXTRUDE,
+        )
+    d.text((ox, oy), text, font=font, fill=fill, stroke_width=stroke, stroke_fill=_BLACK)
+
+    if tail:
+        prefix, word, word_color = tail
+        if word and word != text:
+            xoff = d.textlength(prefix, font=font)
+            d.text((ox + xoff, oy), word, font=font, fill=word_color, stroke_width=stroke, stroke_fill=_BLACK)
+
+    if abs(angle) > 0.05:
+        layer = layer.rotate(angle, resample=Image.BICUBIC, expand=True)
+    return layer
+
+
+def _draw_sparkle(draw, cx: float, cy: float, r: float, color) -> None:
+    k = 0.28
+    pts = [
+        (cx, cy - r), (cx + r * k, cy - r * k), (cx + r, cy), (cx + r * k, cy + r * k),
+        (cx, cy + r), (cx - r * k, cy + r * k), (cx - r, cy), (cx - r * k, cy - r * k),
+    ]
+    draw.polygon(pts, fill=_rgba(color, 235))
+
+
+def _draw_decorations(img, title: str, channel: str) -> None:
+    """Цветные брызги, диагональные клинья, полутоновые точки и звёздочки."""
+    from PIL import Image, ImageDraw
+
+    deco = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(deco)
+    rng = random.Random(sum(ord(c) for c in (title + "|" + channel)) or 7)
+
+    # диагональные цветные клинья в правом верхнем углу
+    d.polygon([(W - 300, 0), (W, 0), (W, 190)], fill=_rgba(_ORANGE, 120))
+    d.polygon([(W - 175, 0), (W, 0), (W, 112)], fill=_rgba(_MAGENTA, 150))
+
+    # брызги по нижним углам (за заголовком)
+    palette = (_ORANGE, _MAGENTA, _PURPLE, _AMBER, _CYAN)
+    for side in (0, 1):
+        for _ in range(5):
+            r = rng.randint(16, 72)
+            if side == 0:
+                x = rng.randint(-20, 330)
+            else:
+                x = W - rng.randint(-20, 330)
+            y = H - rng.randint(-30, 210)
+            color = palette[rng.randrange(len(palette))]
+            d.ellipse([x - r, y - r, x + r, y + r], fill=_rgba(color, rng.randint(55, 95)))
+
+    # полутоновые точки в правом верхнем углу (под плашкой)
+    for row in range(5):
+        for col in range(9):
+            cx = W - 320 + col * 34 + (row % 2) * 17
+            cy = 16 + row * 26
+            if cx > W - 8:
+                continue
+            rad = max(2, 8 - row)
+            d.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=_rgba(_AMBER, 150))
+
+    _paste_rgba(img, deco, 0, 0)
+
+
+def _draw_text_block(
+    img,
+    title: str,
+    font_path: str,
+    max_width: Optional[int] = None,
+    center_x: Optional[int] = None,
+    max_height: int = 396,
+) -> dict:
+    """Огромный заголовок внизу: белые/жёлтые строки с обводкой."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    draw = ImageDraw.Draw(img)
+    upper = title.upper()
+    max_width = int(max_width or (W - 110))
+    center_x = int(center_x or (W // 2))
+    font, lines, line_step, size = _fit_title(draw, upper, font_path, max_width, max_height)
+    stroke = max(6, min(16, int(round(size * 0.08))))
+    depth = max(5, min(14, int(round(size * 0.065))))
+    angles = (-2.0, 1.6, -1.2)
+
+    layers = []
+    for i, line in enumerate(lines):
+        is_last = i == len(lines) - 1
+        fill = _AMBER if is_last else _WHITE
+        tail = None
+        if len(lines) == 1:
+            parts = line.rsplit(" ", 1)
+            if len(parts) == 2 and parts[1]:
+                fill = _WHITE
+                tail = (parts[0] + " ", parts[1], _AMBER)
+            else:
+                fill = _AMBER
+        layer = _render_line_layer(
+            line, font, fill, stroke, depth,
+            angle=angles[i % len(angles)], tail=tail,
+        )
+        layers.append(layer)
+
+    block_h = line_step * len(layers)
+    block_top = H - 44 - block_h
+    multi = len(layers) > 1
+    for i, layer in enumerate(layers):
+        cy = block_top + line_step * i + line_step // 2
+        cx = center_x + ((-26 if i % 2 == 0 else 26) if multi else 0)
+        _paste_rgba(img, layer, cx - layer.width // 2, cy - layer.height // 2)
+    return {
+        "font": font, "lines": lines, "line_step": line_step, "size": size,
+        "block_top": block_top, "block_h": block_h,
+    }
+
+
+def _apply_color_grade(img):
+    from PIL import Image, ImageDraw, ImageEnhance
+
+    img = ImageEnhance.Color(img).enhance(1.32)
+    img = ImageEnhance.Contrast(img).enhance(1.14)
+    img = ImageEnhance.Brightness(img).enhance(1.04)
+    img = ImageEnhance.Sharpness(img).enhance(1.25)
+    return img
+
+
+def _darken_bottom(img):
+    from PIL import Image
+
+    grad = Image.new("L", (1, H))
+    for y in range(H):
+        v = y / H
+        if v <= 0.30:
+            a = 0
+        else:
+            a = int(232 * ((v - 0.30) / 0.70) ** 1.25)
+        grad.putpixel((0, y), a)
+    overlay = Image.new("RGBA", (W, H), _DARK + (255,))
+    overlay.putalpha(grad.resize((W, H)))
+    return Image.alpha_composite(img, overlay)
+
+
+def _draw_frame(img):
+    from PIL import Image, ImageDraw
+
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+    d.rectangle([0, 0, W - 1, H - 1], outline=_rgba(_AMBER, 235), width=6)
+    return Image.alpha_composite(img, overlay)
+
+
+def make_long_preview(
+    video_path,
+    out_jpg,
+    title: str,
+    channel: str = "",
+    minutes: float = 0.0,
+    duration_sec: float = 0.0,
+    at_sec: Optional[float] = None,
+    log: LogFn = None,
+    avoid_ranges: Optional[Sequence[Tuple[float, float]]] = None,
+) -> bool:
+    """Создаёт яркую YouTube-обложку 1280×720: чистый кадр, стикер стримера, крупный заголовок."""
+    try:
+        from PIL import Image, ImageDraw
+    except Exception as e:  # noqa: BLE001
+        _log(log, f"Pillow не установлен — превью не создано ({e}). Запустите install.bat", "warn")
+        return False
+    if not ffmpeg_exe():
+        return False
+
+    out_path = Path(out_jpg)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_files: List[Path] = []
+    try:
+        clean_title = _cover_headline(title, channel, 62)
+        times = _candidate_times(duration_sec, at_sec)
+        candidates: List[dict] = []
+        for idx, t in enumerate(times):
+            frame_path = out_path.with_name(f"{out_path.stem}_f{idx}.jpg")
+            temp_files.append(frame_path)
+            if not _extract_frame(video_path, frame_path, t):
+                continue
+            try:
+                raw = Image.open(frame_path)
+                raw.load()
+                raw = raw.convert("RGB").resize((W, H))
+            except Exception:  # noqa: BLE001
+                continue
+            chat_region = _detect_chat_region(raw)
+            prepared = _prepare_frame(raw, chat_region)
+            score = float(_interest_score(prepared))
+            if avoid_ranges and any(float(a) - 1.0 <= float(t) <= float(b) + 1.0 for a, b in avoid_ranges if float(b) >= float(a)):
+                score *= 0.12
+                _log(log, f"Превью: кадр {float(t):.1f} с приходится на донат-алерт — штраф", "debug")
+            alert = _detect_alert_overlay(prepared)
+            if alert["score"] > 0.15:
+                score *= max(0.22, 1.0 - min(1.0, float(alert["score"])) * 0.8)
+                _log(
+                    log,
+                    f"Превью: на кадре {float(t):.1f} с найдена яркая плашка (похоже на донат-алерт, "
+                    f"оценка {alert['score']:.2f}) — штраф",
+                    "debug",
+                )
+            candidates.append({
+                "time": float(t),
+                "img": prepared,
+                "score": score,
+                "chat": chat_region,
+                "alert": alert,
+            })
+        if not candidates:
+            _log(log, "Превью: не удалось взять кадр из видео", "warn")
+            return False
+        candidates.sort(key=lambda c: -c["score"])
+        top_score = float(candidates[0]["score"])
+        best = candidates[0]
+
+        # Вырезаем стримера из веб-камеры на 1–3 лучших кадрах (без явно плохих)
+        cutout_img = None
+        best_cut_area = 0
+        best_webcam_rect = None
+        for cand in candidates[:3]:
+            if float(cand["score"]) < top_score * 0.72:
+                continue
+            try:
+                res = _extract_streamer_cutout(cand["img"], log=log)
+            except Exception as e:  # noqa: BLE001
+                _log(log, f"Превью: вырезка стримера не удалась ({e})", "debug")
+                res = None
+            if res is None:
+                continue
+            cut, webcam_rect = res
+            area = cut.width * cut.height
+            if area > best_cut_area:
+                best_cut_area = area
+                cutout_img = cut
+                best_webcam_rect = webcam_rect
+                best = cand
+        chat = best.get("chat")
+        chat_txt = f", чат срезан: {chat[0]} {chat[1] * 100:.0f}%" if chat else ""
+        alert_best = best.get("alert") or {}
+        alert_txt = f", алертов на кадре: {len(alert_best.get('boxes') or [])}" if float(alert_best.get("score") or 0) > 0.15 else ""
+        _log(log, f"Превью: выбран кадр на {best['time']:.1f} с (выразительность {best['score']:.1f}{chat_txt}{alert_txt})")
+
+        base_frame = best["img"]
+        if alert_best and alert_best.get("boxes") and float(alert_best.get("score") or 0) > 0.15:
+            try:
+                base_frame = _remove_alert_overlay(base_frame, alert_best)
+                _log(log, f"Превью: донат-плашка убрана с кадра ({len(alert_best.get('boxes') or [])} обл.)")
+            except Exception as e:  # noqa: BLE001
+                _log(log, f"Превью: не удалось убрать плашку ({e})", "debug")
+        plain_bg = False
+        if cutout_img is not None and _is_plain_frame(base_frame):
+            plain_bg = True
+            base_frame = _brand_backdrop()
+        elif best_webcam_rect is not None:
+            try:
+                base_frame = _cover_webcam(base_frame, best_webcam_rect)
+            except Exception as e:  # noqa: BLE001
+                _log(log, f"Превью: не удалось закрыть веб-камеру ({e})", "debug")
+        img = base_frame.convert("RGBA") if plain_bg else _apply_color_grade(base_frame).convert("RGBA")
+        img = _darken_bottom(img)
+
+        sticker = None
+        if cutout_img is not None:
+            try:
+                sticker = _make_streamer_sticker(cutout_img, max_height=262.0, max_width=280.0)
+            except Exception as e:  # noqa: BLE001
+                _log(log, f"Превью: стикер стримера не создан ({e})", "debug")
+                sticker = None
+            else:
+                _log(log, f"Превью: стример вырезан из фона ({cutout_img.width}×{cutout_img.height})")
+
+        font_path = _find_font(_TITLE_FONT_FILES)
+        layout = _draw_text_block(
+            img, clean_title, font_path,
+            max_width=W - 110, center_x=W // 2, max_height=340,
+        )
+        if sticker is not None:
+            avail = max(150, int(layout["block_top"]) - 100)
+            if sticker.height > avail:
+                ratio = max(0.45, avail / float(sticker.height))
+                sticker = sticker.resize(
+                    (max(1, int(sticker.width * ratio)), max(1, int(sticker.height * ratio))),
+                    Image.LANCZOS,
+                )
+            sx = W - sticker.width - 18
+            sy = max(94, int(layout["block_top"]) - sticker.height - 14)
+            _paste_rgba(img, sticker, sx, sy)
+
+        # Плашку/подпись канала справа сверху не добавляем — только стикер, заголовок и рамка.
+        img = _draw_frame(img)
+
+        img.convert("RGB").save(out_path, "JPEG", quality=93, optimize=True)
+        return out_path.is_file()
+    except Exception as e:  # noqa: BLE001
+        _log(log, f"Не удалось создать превью: {e}", "warn")
+        return False
+    finally:
+        for p in temp_files:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass

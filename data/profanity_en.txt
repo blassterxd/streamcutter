@@ -1,0 +1,27 @@
+# English profanity: regular expressions (one per line, case-insensitive).
+
+\bf+u+c+k+[a-z]*
+\bs+h+i+t+[a-z]*
+\bb+i+t+c+h+[a-z]*
+\ba+s+s+h+o+l+e+[a-z]*
+\bc+u+n+t+[a-z]*
+\bd+i+c+k+(?:head|heads|wad|s)?[a-z]*
+\bmotherfuck[a-z]*
+\bn+i+g+[g+]*[eao]?[a-z]*
+\bf+a+g+[a-z]*
+\bslut[a-z]*
+\bwhore[a-z]*
+\bbastard[a-z]*
+\bpiss[a-z]*
+\bpussy[a-z]*
+\bretard[a-z]*
+\bporn[a-z]*
+\bwank[a-z]*
+\bcum+(?:shot|ming)?\b
+# Транслит русского мата латиницей
+\bb+l+[yi]+a+t?[a-z]*
+\bp+i+z+d+[a-z]*
+\b(?:ebat|ebal|ebanut|zaebal|naebal|uebal|eblan)[a-z]*
+\bs+u+k+a+(?:[a-z]+)?\b
+\b(?:huy|hui|xuy|xyi|huylo|huila|huina)[a-z]*
+\b(?:pidor|pidar|gandon|gondon|mudak|mudilo|dolboeb)[a-z]*

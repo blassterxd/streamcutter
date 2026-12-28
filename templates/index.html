@@ -1,0 +1,798 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>StreamCutter — автонарезки со стримов</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%239146ff'/%3E%3Cstop offset='1' stop-color='%23ff4d8d'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpath d='M20 18l24 28M44 18L20 46' stroke='%23fff' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='18' cy='48' r='6' fill='none' stroke='%23fff' stroke-width='4'/%3E%3Ccircle cx='46' cy='48' r='6' fill='none' stroke='%23fff' stroke-width='4'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<div class="bg-glow" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="container topbar-inner">
+    <div class="brand">
+      <span class="brand-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>
+      </span>
+      <span class="brand-text">
+        <strong>StreamCutter</strong>
+        <small>автонарезки со стримов Twitch</small>
+      </span>
+    </div>
+    <div class="env-chips" id="env-chips" title="Состояние окружения">
+      <button type="button" class="chip" id="chip-ffmpeg" data-goto="settings">ffmpeg: …</button>
+      <button type="button" class="chip" id="chip-stt" data-goto="settings">речь: …</button>
+      <button type="button" class="chip" id="chip-gpu" data-goto="settings">GPU: …</button>
+      <button type="button" class="chip" id="chip-twitch" data-goto="help">Twitch: …</button>
+      <button type="button" class="chip" id="chip-llm" data-goto="settings">LLM: …</button>
+    </div>
+  </div>
+</header>
+
+<main class="container">
+  <nav class="tabs" role="tablist">
+    <button type="button" class="tab-btn active" data-tab="cut" role="tab">Нарезка</button>
+    <button type="button" class="tab-btn" data-tab="results" role="tab">Результаты <span class="tab-count" id="results-count">0</span></button>
+    <button type="button" class="tab-btn" data-tab="settings" role="tab">Настройки</button>
+    <button type="button" class="tab-btn" data-tab="help" role="tab">Справка</button>
+  </nav>
+
+  <!-- ===================== НАРЕЗКА ===================== -->
+  <section class="tab-panel active" id="tab-cut">
+    <div class="hero">
+      <h1>Что нарезаем?</h1>
+      <p>Выберите источник — приложение само найдёт моменты, вырежет скучное и донаты, уберёт мат и придумает название.</p>
+    </div>
+
+    <div class="mode-grid" id="mode-grid">
+      <button type="button" class="mode-card selected" data-mode="vod">
+        <span class="mode-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+        </span>
+        <span class="mode-badge">Умный поиск</span>
+        <strong>Хайлайты из VOD</strong>
+        <span class="mode-desc">Анализ чата последнего стрима: пики активности, эмоции и донаты → нарезка лучших моментов.</span>
+      </button>
+      <button type="button" class="mode-card" data-mode="long">
+        <span class="mode-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><line x1="7" y1="4" x2="7" y2="20"/><line x1="17" y1="4" x2="17" y2="20"/><line x1="2" y1="9" x2="7" y2="9"/><line x1="2" y1="15" x2="7" y2="15"/><line x1="17" y1="15" x2="22" y2="15"/><line x1="17" y1="9" x2="22" y2="9"/></svg>
+        </span>
+        <span class="mode-badge">Истории и реакции</span>
+        <strong>Длинные видео</strong>
+        <span class="mode-desc">Ролики от 8 минут (или авто 8–60 мин по активности чата): стример рассказывает историю или смотрит видео — приложение найдёт темы, решит, сколько роликов получится, придумает названия и сделает яркие обложки.</span>
+      </button>
+      <button type="button" class="mode-card" data-mode="clips">
+        <span class="mode-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
+        </span>
+        <span class="mode-badge">Быстро</span>
+        <strong>Лучшие клипы канала</strong>
+        <span class="mode-desc">Готовые клипы Twitch по просмотрам за период. Обработаем мат, формат и придумаем новое название.</span>
+      </button>
+      <button type="button" class="mode-card" data-mode="url">
+        <span class="mode-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        </span>
+        <span class="mode-badge">Точно</span>
+        <strong>По ссылке</strong>
+        <span class="mode-desc">Клип, VOD или канал Twitch — вставьте ссылку, остальное приложение сделает само.</span>
+      </button>
+      <button type="button" class="mode-card" data-mode="local">
+        <span class="mode-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/><polyline points="8 12 12 16 16 12"/><line x1="12" y1="4" x2="12" y2="16"/></svg>
+        </span>
+        <span class="mode-badge">Без Twitch</span>
+        <strong>Локальный файл</strong>
+        <span class="mode-desc">Загрузите MP4, MKV, MOV или WEBM — приложение распознает речь, нарежет длинные ролики, сделает Shorts и обложки.</span>
+      </button>
+    </div>
+
+    <form id="run-form" class="card run-card" autocomplete="off">
+      <div class="mode-fields" data-for="clips vod long">
+        <label class="field">
+          <span>Канал Twitch</span>
+          <input type="text" id="run-channel" placeholder="логин канала, например stintik" spellcheck="false">
+        </label>
+      </div>
+      <div class="mode-fields hidden" data-for="clips">
+        <label class="field">
+          <span>Период отбора клипов</span>
+          <select id="run-period">
+            <option value="week">За неделю</option>
+            <option value="day">За сутки</option>
+            <option value="month">За месяц</option>
+            <option value="all">За всё время</option>
+          </select>
+        </label>
+      </div>
+      <div class="mode-fields" data-for="vod long">
+        <label class="field">
+          <span>Стрим (VOD)</span>
+          <div class="vod-row">
+            <select id="run-vod">
+              <option value="">Последний VOD (авто)</option>
+            </select>
+            <button type="button" class="btn btn-sm" id="load-vods-btn">Показать стримы</button>
+          </div>
+          <small class="muted" id="run-vod-hint">Введите канал Twitch и нажмите «Показать стримы», чтобы выбрать конкретный стрим.</small>
+        </label>
+        <label class="field">
+          <span>Глубина анализа чата</span>
+          <select id="run-analysis">
+            <option value="0">Весь VOD</option>
+            <option value="1">Последний 1 час</option>
+            <option value="2">Последние 2 часа</option>
+            <option value="4">Последние 4 часа</option>
+            <option value="6">Последние 6 часов</option>
+          </select>
+        </label>
+      </div>
+      <div class="mode-fields hidden" data-for="long local">
+        <label class="field">
+          <span>Длина ролика</span>
+          <select id="run-long-minutes">
+            <option value="0" selected>Авто — по активности чата (от 8 мин)</option>
+            <option value="8">8 минут</option>
+            <option value="10">10 минут</option>
+            <option value="15">15 минут</option>
+            <option value="20">20 минут</option>
+            <option value="30">30 минут</option>
+            <option value="45">45 минут</option>
+            <option value="60">60 минут</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Количество роликов</span>
+          <select id="run-long-count">
+            <option value="0" selected>Авто — сколько найдётся подходящих тем</option>
+            <option value="1">1 ролик</option>
+            <option value="2">2 ролика</option>
+            <option value="3">3 ролика</option>
+            <option value="4">4 ролика</option>
+            <option value="5">5 роликов</option>
+            <option value="6">6 роликов</option>
+            <option value="8">8 роликов</option>
+            <option value="10">10 роликов</option>
+            <option value="12">12 роликов</option>
+          </select>
+        </label>
+        <div class="switches long-switches">
+          <label class="switch-field" id="run-draft-wrap" title="Сначала показывает найденные окна, названия и кадры обложки — рендер запускается только после подтверждения">
+            <input type="checkbox" id="run-draft" checked>
+            <span class="switch" aria-hidden="true"></span>
+            <span class="switch-label">Черновик перед рендером</span>
+          </label>
+          <label class="switch-field" title="Автоматически сделает 1–2 вертикальных ролика 9:16 из лучших моментов длинного видео">
+            <input type="checkbox" id="run-shorts" checked>
+            <span class="switch" aria-hidden="true"></span>
+            <span class="switch-label">Вертикальные Shorts из длинных</span>
+          </label>
+        </div>
+      </div>
+      <div class="mode-fields hidden" data-for="url">
+        <label class="field">
+          <span>Ссылка на клип, VOD или канал</span>
+          <input type="url" id="run-url" placeholder="https://www.twitch.tv/videos/… или https://clips.twitch.tv/…" spellcheck="false">
+        </label>
+      </div>
+      <div class="mode-fields hidden" data-for="local">
+        <label class="field">
+          <span>Видеофайл для нарезки</span>
+          <input type="file" id="run-local-file" accept="video/*,.mkv,.mp4,.mov,.m4v,.ts,.webm,.avi">
+          <small class="muted" id="run-local-hint">MP4, MKV, MOV, M4V, TS, WEBM или AVI. Файл загружается локально и не покидает компьютер.</small>
+        </label>
+      </div>
+
+      <div class="run-grid">
+        <label class="field field-sm" id="run-count-wrap">
+          <span>Количество клипов</span>
+          <select id="run-count">
+            <option value="1">1</option><option value="2">2</option><option value="3">3</option>
+            <option value="4">4</option><option value="5" selected>5</option><option value="6">6</option>
+            <option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="10">10</option>
+          </select>
+        </label>
+        <label class="field field-sm">
+          <span>Формат</span>
+          <select id="run-format">
+            <option value="source">16:9 — исходный</option>
+            <option value="vertical">9:16 — вертикально</option>
+          </select>
+        </label>
+        <label class="field field-sm" id="run-vertical-wrap">
+          <span>Вертикальный режим</span>
+          <select id="run-vertical-mode">
+            <option value="blur">Размытый фон</option>
+            <option value="crop">Кроп по центру</option>
+          </select>
+        </label>
+        <label class="field field-sm">
+          <span>Донаты в нарезке</span>
+          <select id="run-donation-mode">
+            <option value="cut">Вырезать донаты</option>
+            <option value="keep">Оставлять донаты</option>
+            <option value="separate">Донаты — отдельными клипами</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="switches">
+        <label class="switch-field">
+          <input type="checkbox" id="run-censor-enabled" checked>
+          <span class="switch" aria-hidden="true"></span>
+          <span class="switch-label">Убирать мат в звуке</span>
+        </label>
+        <label class="field field-inline" id="run-censor-mode-wrap">
+          <span class="sr-only">Режим цензуры</span>
+          <select id="run-censor-mode">
+            <option value="mute" selected>Тишина</option>
+            <option value="beep">Бип 1 кГц</option>
+          </select>
+        </label>
+        <label class="switch-field">
+          <input type="checkbox" id="run-cut-pauses" checked>
+          <span class="switch" aria-hidden="true"></span>
+          <span class="switch-label">Вырезать паузы (автомонтаж)</span>
+        </label>
+        <label class="switch-field">
+          <input type="checkbox" id="run-subtitles-enabled" checked>
+          <span class="switch" aria-hidden="true"></span>
+          <span class="switch-label">Автосубтитры (спокойный стиль)</span>
+        </label>
+        <label class="switch-field" id="run-donation-keep-wrap" title="Если донат вызвал бурю в чате и у стримера получился содержательный ответ — он останется в клипе">
+          <input type="checkbox" id="run-donation-keep-interesting" checked>
+          <span class="switch" aria-hidden="true"></span>
+          <span class="switch-label">Оставлять супер-интересные донаты</span>
+        </label>
+      </div>
+
+      <div class="run-actions">
+        <button type="submit" class="btn btn-primary btn-lg" id="run-btn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          Запустить нарезку
+        </button>
+        <button type="button" class="btn" id="saved-drafts-btn">Черновики на диске <span id="saved-drafts-count">0</span></button>
+        <p class="hint">Готовые клипы сохраняются в папку <code>output</code> проекта. Первый запуск может занять больше времени — модель речи уже установлена.</p>
+      </div>
+    </form>
+
+    <div class="card job-panel hidden" id="job-panel">
+      <div class="job-head">
+        <div>
+          <div class="job-kicker">Текущая задача</div>
+          <div class="job-stage" id="job-stage">Подготовка…</div>
+        </div>
+        <div class="job-right">
+          <span class="job-pct" id="job-pct">0%</span>
+          <button class="btn btn-ghost btn-sm" id="job-cancel" type="button">Отменить</button>
+        </div>
+      </div>
+      <div class="progress"><div class="progress-bar" id="job-bar"></div></div>
+      <div class="job-meta">
+        <span id="job-status-label">…</span>
+        <span id="job-elapsed"></span>
+      </div>
+      <div class="job-summary hidden" id="job-summary"></div>
+      <pre class="job-log" id="job-log" aria-live="polite"></pre>
+    </div>
+
+    <div class="card draft-panel hidden" id="draft-panel">
+      <div class="draft-head">
+        <div>
+          <div class="job-kicker">Черновик перед рендером</div>
+          <h2>Проверьте ролики перед долгой обработкой</h2>
+          <p class="muted">Можно поправить название, описание, границы на таймлайне VOD и выбрать кадр обложки. Потом нажмите «Запустить рендер выбранных».</p>
+        </div>
+        <div class="section-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="draft-clear-btn">Скрыть</button>
+          <button type="button" class="btn btn-sm" id="draft-save-btn">Сохранить черновики</button>
+          <button type="button" class="btn btn-primary" id="draft-render-btn">Запустить рендер выбранных</button>
+        </div>
+      </div>
+      <div class="draft-bulk">
+        <label class="field field-sm">
+          <span>Массово: название для всех</span>
+          <input type="text" id="draft-bulk-title" placeholder="Одинаковое название (необязательно)">
+        </label>
+        <label class="field field-sm">
+          <span>Массово: описание для всех</span>
+          <input type="text" id="draft-bulk-desc" placeholder="Добавить описание ко всем">
+        </label>
+        <div class="draft-bulk-actions">
+          <button type="button" class="btn btn-sm" id="draft-bulk-apply">Применить ко всем</button>
+          <label class="field field-sm">
+            <span>Сдвиг всех границ, сек</span>
+            <input type="number" id="draft-bulk-shift" placeholder="+30 или -15" step="1">
+          </label>
+          <button type="button" class="btn btn-sm" id="draft-bulk-shift-apply">Сдвинуть все</button>
+        </div>
+      </div>
+      <div class="draft-list" id="draft-list"></div>
+    </div>
+
+    <div class="card queue-panel hidden" id="queue-panel">
+      <div class="draft-head">
+        <div>
+          <div class="job-kicker">Очередь и последние задачи</div>
+          <p class="muted">Задачи выполняются по одной: следующая стартует после завершения текущей.</p>
+        </div>
+        <button type="button" class="btn btn-sm" id="queue-refresh">Обновить</button>
+      </div>
+      <div class="queue-list" id="queue-list"></div>
+    </div>
+  </section>
+
+  <!-- ===================== РЕЗУЛЬТАТЫ ===================== -->
+  <section class="tab-panel" id="tab-results">
+    <div class="section-head">
+      <div>
+        <h1>Готовые нарезки</h1>
+        <p class="muted">Все клипы лежат в папке <code id="output-path">output</code>. Можно смотреть прямо здесь.</p>
+      </div>
+      <div class="section-actions">
+        <input type="search" class="search-input" id="results-search" placeholder="Поиск: название, канал, тема…" aria-label="Поиск по готовым нарезкам">
+        <button type="button" class="btn btn-sm" id="results-refresh">Обновить</button>
+        <button type="button" class="btn btn-sm" id="open-output-btn">Открыть папку</button>
+      </div>
+    </div>
+    <div class="disk-bar card">
+      <span id="disk-summary" class="muted small">Считаю место на диске…</span>
+      <div class="section-actions">
+        <span id="trash-summary" class="muted small"></span>
+        <button type="button" class="btn btn-sm" id="trash-restore-btn">Восстановить из корзины</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="trash-purge-btn">Очистить корзину</button>
+        <button type="button" class="btn btn-sm" id="disk-cleanup-btn">Очистить временные файлы</button>
+      </div>
+    </div>
+    <div class="disk-bar card" id="eval-bar">
+      <span id="eval-summary" class="muted small">Эталон качества: загружаю…</span>
+      <div class="section-actions">
+        <button type="button" class="btn btn-sm" id="eval-build-btn">Собрать эталон из готовых роликов</button>
+        <button type="button" class="btn btn-sm" id="eval-run-btn">Проверить качество выбора</button>
+      </div>
+    </div>
+    <div class="results-toolbar card">
+      <label class="field field-inline"><span>Режим</span>
+        <select id="filter-mode">
+          <option value="">Все режимы</option>
+          <option value="clips">Клипы</option>
+          <option value="vod">VOD</option>
+          <option value="long">Длинные</option>
+          <option value="url">Ссылка</option>
+        </select>
+      </label>
+      <label class="field field-inline"><span>Канал</span>
+        <select id="filter-channel"><option value="">Все каналы</option></select>
+      </label>
+      <label class="filter-check"><input type="checkbox" id="filter-shorts"> только с Shorts</label>
+      <label class="field field-inline"><span>Сортировка</span>
+        <select id="results-sort">
+          <option value="newest">Сначала новые</option>
+          <option value="oldest">Сначала старые</option>
+          <option value="largest">Самые большие</option>
+          <option value="channel">По каналу</option>
+          <option value="shorts">Сначала с Shorts</option>
+        </select>
+      </label>
+      <label class="filter-check"><input type="checkbox" id="select-all-results"> выбрать все</label>
+      <label class="field field-inline"><span>Шаблон экспорта</span>
+        <select id="export-template"><option value="">Авто (по каналу)</option></select>
+      </label>
+      <button type="button" class="btn btn-sm" id="bulk-export-btn">Экспортировать выбранные</button>
+      <button type="button" class="btn btn-sm" id="bulk-copy-btn">Копировать описания выбранных</button>
+      <button type="button" class="btn btn-sm btn-ghost" id="bulk-delete-btn">В корзину выбранные</button>
+    </div>
+    <div class="results-grid" id="results-grid"></div>
+    <div class="empty-state" id="results-empty">
+      <div class="empty-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
+      </div>
+      <h3>Пока нет готовых нарезок</h3>
+      <p>Запустите первую нарезку на вкладке «Нарезка» — результаты появятся здесь.</p>
+      <button type="button" class="btn btn-primary" data-goto="cut">Перейти к нарезке</button>
+    </div>
+  </section>
+
+  <!-- ===================== НАСТРОЙКИ ===================== -->
+  <section class="tab-panel" id="tab-settings">
+    <div class="section-head">
+      <div>
+        <h1>Настройки</h1>
+        <p class="muted">Параметры сохраняются в <code>settings.json</code> рядом с приложением.</p>
+      </div>
+      <div class="section-actions">
+        <span class="save-status" id="settings-status"></span>
+        <button type="button" class="btn btn-primary" id="settings-save">Сохранить настройки</button>
+      </div>
+    </div>
+
+    <form id="settings-form" autocomplete="off">
+      <div class="settings-grid">
+        <div class="card settings-card settings-wide">
+          <h2>Генерация названий (LLM)</h2>
+          <p class="muted small">Нейросеть придумает цепляющий заголовок, описание и хештеги. Подходит любой OpenAI-совместимый API: OpenAI, OpenRouter, локальный Ollama. Если LLM выключена или недоступна — используются офлайн-шаблоны.</p>
+          <label class="switch-field">
+            <input type="checkbox" data-setting="llm_enabled">
+            <span class="switch" aria-hidden="true"></span>
+            <span class="switch-label">Использовать LLM для заголовков</span>
+          </label>
+          <div class="two-col">
+            <label class="field">
+              <span>Адрес API (base URL)</span>
+              <input type="text" data-setting="llm_base_url" placeholder="https://api.openai.com/v1" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>Модель</span>
+              <input type="text" data-setting="llm_model" placeholder="gpt-4o-mini" spellcheck="false">
+            </label>
+          </div>
+          <label class="field">
+            <span>API-ключ <em class="muted">(хранится локально в settings.json)</em></span>
+            <input type="password" data-setting="llm_api_key" placeholder="sk-…" spellcheck="false" autocomplete="new-password">
+          </label>
+          <label class="switch-field">
+            <input type="checkbox" data-setting="llm_autodetect">
+            <span class="switch" aria-hidden="true"></span>
+            <span class="switch-label">Искать локальную LLM автоматически (Ollama / LM Studio)</span>
+          </label>
+          <div class="test-row">
+            <div class="llm-actions">
+              <button type="button" class="btn btn-sm" id="llm-discover-btn">Найти локальную LLM</button>
+              <button type="button" class="btn btn-sm" id="llm-check-btn">Проверить подключение</button>
+              <button type="button" class="btn btn-sm" id="test-title-btn">Проверить заголовок</button>
+            </div>
+            <div class="test-result hidden" id="llm-check-result"></div>
+            <div class="test-result hidden" id="test-title-result"></div>
+          </div>
+        </div>
+
+        <div class="card settings-card">
+          <h2>Цензура мата</h2>
+          <p class="muted small">Слова находятся в распознанной речи (Whisper) и маскируются в названиях. «Тишина» — полное заглушение (по умолчанию, спокойнее всего), «Бип» — короткий сигнал 1 кГц поверх слова.</p>
+          <label class="switch-field">
+            <input type="checkbox" data-setting="censor_enabled">
+            <span class="switch" aria-hidden="true"></span>
+            <span class="switch-label">Убирать мат в звуке и названиях</span>
+          </label>
+          <label class="field">
+            <span>Режим цензуры</span>
+            <select data-setting="censor_mode">
+              <option value="mute" selected>Тишина (по умолчанию)</option>
+              <option value="beep">Бип 1 кГц</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Дополнительные слова <em class="muted">(через запятую; <code>re:шаблон</code> — регулярное выражение)</em></span>
+            <textarea data-setting="censor_extra_words" rows="3" placeholder="например: хер, хрен, re:бл[яе]т+" spellcheck="false"></textarea>
+          </label>
+        </div>
+
+        <div class="card settings-card">
+          <h2>Распознавание речи</h2>
+          <p class="muted small">faster-whisper работает офлайн на процессоре. Модель small уже скачана; другую можно выбрать здесь — она загрузится при первом использовании.</p>
+          <div class="two-col">
+            <label class="field">
+              <span>Модель Whisper</span>
+              <select data-setting="stt_model">
+                <option value="tiny">tiny — быстрая, минимум точности</option>
+                <option value="base">base — быстрая</option>
+                <option value="small">small — рекомендуемая</option>
+                <option value="medium">medium — точнее, медленнее</option>
+                <option value="large-v3">large-v3 — максимальная точность</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Язык речи</span>
+              <select data-setting="stt_language">
+                <option value="ru">Русский</option>
+                <option value="auto">Определять автоматически</option>
+                <option value="en">English</option>
+                <option value="uk">Українська</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="card settings-card">
+          <h2>Ускорение на видеокарте</h2>
+          <p class="muted small">Распознавание речи — через whisper.cpp (Vulkan), кодирование видео — аппаратно (AMD AMF, NVIDIA NVENC, Intel Quick Sync). Если GPU недоступна, приложение автоматически переключится на CPU.</p>
+          <div class="two-col">
+            <label class="field">
+              <span>Распознавание речи</span>
+              <select data-setting="stt_device">
+                <option value="auto">Авто (GPU, если доступно)</option>
+                <option value="gpu">Только GPU (Vulkan)</option>
+                <option value="cpu">Только CPU (faster-whisper)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Кодирование видео</span>
+              <select data-setting="encoder">
+                <option value="auto">Авто (GPU, если доступно)</option>
+                <option value="gpu">Только GPU (AMF/NVENC)</option>
+                <option value="cpu">Только CPU (libx264)</option>
+              </select>
+            </label>
+          </div>
+          <p class="muted small">Для GPU-распознавания нужна модель ggml: small уже скачана, остальные докачаются при первом использовании.</p>
+        </div>
+
+        <div class="card settings-card">
+          <h2>Автосубтитры</h2>
+          <p class="muted small">Спокойный стиль: тёплый светлый текст, мягкая тень, плавное появление — без капса, прыжков и ярких цветов. Слова синхронизированы с речью; мат маскируется, если включена цензура.</p>
+          <label class="switch-field">
+            <input type="checkbox" data-setting="subtitles_enabled">
+            <span class="switch" aria-hidden="true"></span>
+            <span class="switch-label">Вжигать субтитры в видео</span>
+          </label>
+          <div class="two-col">
+            <label class="field">
+              <span>Шрифт субтитров</span>
+              <select data-setting="subtitles_font">
+                <option value="Segoe UI">Segoe UI — спокойный (по умолчанию)</option>
+                <option value="Calibri">Calibri</option>
+                <option value="Verdana">Verdana</option>
+                <option value="Tahoma">Tahoma</option>
+                <option value="Georgia">Georgia</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Стиль субтитров</span>
+              <select data-setting="subtitles_style">
+                <option value="calm">Спокойный — тёплый текст (по умолчанию)</option>
+                <option value="bold">Крупный — жирный капс</option>
+                <option value="highlight">Подсветка слова — как в Shorts</option>
+              </select>
+            </label>
+          </div>
+          <label class="switch-field">
+            <input type="checkbox" data-setting="shorts_auto_crop">
+            <span class="switch" aria-hidden="true"></span>
+            <span class="switch-label">Shorts: авто-кадрирование 9:16 по лицу</span>
+          </label>
+        </div>
+
+        <div class="card settings-card">
+          <h2>Автомонтаж</h2>
+          <p class="muted small">Паузы вырезаются по словам транскрипта: скучные участки без речи склеиваются, клип становится плотнее. В режиме «вырезать» донат удаляется вместе с чтением и ответом стримера по смыслу (до ~75 с).</p>
+          <label class="switch-field">
+            <input type="checkbox" data-setting="cut_pauses">
+            <span class="switch" aria-hidden="true"></span>
+            <span class="switch-label">Вырезать паузы</span>
+          </label>
+          <label class="switch-field">
+            <input type="checkbox" data-setting="long_cleanup">
+            <span class="switch" aria-hidden="true"></span>
+            <span class="switch-label">Длинные видео: вырезать рекламу, длинные паузы и «воду»</span>
+          </label>
+          <label class="switch-field">
+            <input type="checkbox" data-setting="long_zoom">
+            <span class="switch" aria-hidden="true"></span>
+            <span class="switch-label">Длинные видео: лёгкий зум на реакциях</span>
+          </label>
+          <div class="two-col">
+            <label class="field">
+              <span>Пауза считается скучной от, сек</span>
+              <input type="number" data-setting="pause_min_sec" data-type="number" min="0.6" max="6" step="0.1">
+            </label>
+            <label class="field">
+              <span>Что делать с донатами</span>
+              <select data-setting="donation_mode">
+                <option value="cut">Вырезать из клипов</option>
+                <option value="keep">Оставлять в клипах</option>
+                <option value="separate">Донаты — отдельными клипами</option>
+              </select>
+            </label>
+          </div>
+          <label class="switch-field">
+            <input type="checkbox" data-setting="donation_keep_interesting">
+            <span class="switch" aria-hidden="true"></span>
+            <span class="switch-label">Оставлять супер-интересные донаты с хорошим ответом</span>
+          </label>
+          <p class="muted small">Работает в режиме «вырезать»: если чат бурно отреагировал на донат (хайп, эмодзи, всплеск сообщений, крупная сумма), а стример дал содержательный ответ (не меньше 6 слов) — донат останется в клипе. Скучные донаты и пустые «спасибо» вырезаются вместе с ответом.</p>
+        </div>
+
+        <div class="card settings-card">
+          <h2>Формат и качество</h2>
+          <div class="two-col">
+            <label class="field">
+              <span>Формат</span>
+              <select data-setting="format">
+                <option value="source">16:9 — как на стриме</option>
+                <option value="vertical">9:16 — вертикальные Shorts/Reels</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Вертикальный режим</span>
+              <select data-setting="vertical_mode">
+                <option value="blur">Размытый фон</option>
+                <option value="crop">Кроп по центру</option>
+              </select>
+            </label>
+          </div>
+          <label class="field">
+            <span>Максимальная высота</span>
+            <select data-setting="max_height" data-type="number">
+              <option value="720">720p</option>
+              <option value="1080">1080p</option>
+              <option value="1440">1440p</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Лимит кэша скачанных VOD, ГБ <em class="muted">(0 — без лимита; старые фрагменты удаляются автоматически)</em></span>
+            <input type="number" data-setting="vod_cache_limit_gb" data-type="number" min="0" max="200" step="0.5">
+          </label>
+        </div>
+
+        <div class="card settings-card settings-wide">
+          <h2>Экспорт и шаблоны под канал</h2>
+          <p class="muted small">Экспорт копирует видео, обложку, Shorts и метаданные в <code>output/export/&lt;id&gt;_&lt;название&gt;</code> (metadata.json и metadata.csv). Шаблон с именем канала подхватывается автоматически. Плейсхолдеры: <code>{title}</code>, <code>{description}</code>, <code>{chapters}</code>, <code>{hashtags}</code>, <code>{hook}</code>, <code>{source_url}</code>, <code>{channel}</code>.</p>
+          <div class="two-col">
+            <label class="field">
+              <span>Имя шаблона (например, имя канала)</span>
+              <input type="text" id="export-tpl-name" placeholder="stintik" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>Шаблон названия</span>
+              <input type="text" id="export-tpl-title" placeholder="{title}" spellcheck="false">
+            </label>
+          </div>
+          <label class="field">
+            <span>Шаблон описания</span>
+            <textarea id="export-tpl-description" rows="3" spellcheck="false" placeholder="{description}&#10;&#10;{chapters}&#10;&#10;{hashtags}"></textarea>
+          </label>
+          <label class="field">
+            <span>Шаблон тегов</span>
+            <input type="text" id="export-tpl-tags" placeholder="{hashtags}" spellcheck="false">
+          </label>
+          <div class="test-row">
+            <button type="button" class="btn btn-sm" id="export-tpl-save">Сохранить шаблон</button>
+            <div class="test-result hidden" id="export-tpl-status"></div>
+          </div>
+        </div>
+
+        <div class="card settings-card settings-wide">
+          <h2>Умолчания нарезки</h2>
+          <div class="three-col">
+            <label class="field">
+              <span>Канал по умолчанию</span>
+              <input type="text" data-setting="twitch_channel" placeholder="логин канала" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>Количество клипов</span>
+              <input type="number" data-setting="clip_count" data-type="number" min="1" max="12" step="1">
+            </label>
+            <label class="field">
+              <span>Минимальная длительность, сек</span>
+              <input type="number" data-setting="clip_min_sec" data-type="number" min="10" max="90" step="1">
+            </label>
+            <label class="field">
+              <span>Максимальная длительность, сек</span>
+              <input type="number" data-setting="clip_max_sec" data-type="number" min="15" max="120" step="1">
+            </label>
+            <label class="field">
+              <span>Анализировать чат, часов <em class="muted">(0 — весь VOD)</em></span>
+              <input type="number" data-setting="analysis_hours" data-type="number" min="0" max="48" step="0.5">
+            </label>
+            <label class="field">
+              <span>Длина длинного ролика, мин <em class="muted">(0 — авто: 8–60 мин по активности чата; вручную 8–90)</em></span>
+              <input type="number" data-setting="long_minutes" data-type="number" min="0" max="90" step="1">
+            </label>
+            <label class="field">
+              <span>Количество длинных роликов <em class="muted">(0 — авто: до 5 сильных независимых окон; вручную до 12)</em></span>
+              <input type="number" data-setting="long_count" data-type="number" min="0" max="12" step="1">
+            </label>
+          </div>
+        </div>
+      </div>
+    </form>
+  </section>
+
+  <!-- ===================== СПРАВКА ===================== -->
+  <section class="tab-panel" id="tab-help">
+    <div class="hero">
+      <h1>Как это работает</h1>
+      <p>StreamCutter — локальное приложение: всё считается на вашем компьютере, ничего не отправляется наружу, кроме запросов к Twitch и (по желанию) к выбранной вами LLM.</p>
+    </div>
+
+    <div class="help-grid">
+      <div class="card help-card">
+        <h2>1. Источник</h2>
+        <ul>
+          <li><strong>Хайлайты из VOD</strong> — берётся последний сохранённый VOD канала (или выбранный вами стрим), загружается чат-реплей и ищутся пики активности: сообщения, уникальные авторы, эмодзи, капс, «хайповые» слова, донаты.</li>
+          <li><strong>Выбор конкретного стрима (VOD):</strong> введите канал, нажмите «Показать стримы» и выберите нужный VOD в списке (дата, название, длительность). Если оставить «Последний VOD (авто)» — берётся последний сохранённый стрим.</li>
+          <li><strong>Лучшие клипы канала</strong> — готовые клипы Twitch за день/неделю/месяц/всё время, отсортированные по просмотрам.</li>
+          <li><strong>По ссылке</strong> — клип, VOD или канал.</li>
+          <li><strong>Длинные видео</strong> — ролики от 8 до 90 минут: режим «Авто» (по умолчанию) сам выбирает длину от 8 до 60 минут по устойчивой активности чата, вручную можно задать 8–90. Количество роликов тоже «Авто»: приложение берёт столько сильных непересекающихся окон, сколько реально нашло в VOD (обычно 1–5), вручную можно выбрать 1–12. Распознавание речи, тема и тип (история / реакция на видео / обсуждение), заголовок, яркая обложка 1280×720 и подпись по смыслу.</li>
+        </ul>
+      </div>
+      <div class="card help-card">
+        <h2>2. Отбор и монтаж</h2>
+        <ul>
+          <li>Лучшие окна выбираются по рейтингу активности чата; для длинных роликов — по ровной активности на протяжении всего окна. В режиме «Авто» проверяются окна 3–60 минут и берётся самое длинное, где интерес чата на минуту не падает ниже 78% от лучшего.</li>
+          <li>«Количество роликов» для длинных видео — это число разных длинных окон (тем), а не дробление одного окна на части. В режиме «Авто» остаются только сильные независимые окна: счёт не ниже 60% от лучшего, чат активен минимум в половине окна, максимум 5 роликов.</li>
+          <li>Скачивается только нужный фрагмент VOD (через yt-dlp + ffmpeg), а не весь стрим.</li>
+          <li>Whisper (GPU Vulkan или CPU) распознаёт речь с пословными таймкодами; паузы вырезаются, фрагменты склеиваются.</li>
+          <li>Донаты в режиме «вырезать» удаляются вместе с чтением и ответом стримера по смыслу (до ~75 с); супер-интересные донаты с содержательным ответом остаются.</li>
+          <li>Вертикальный формат 9:16: размытый фон или кроп по центру. Кодирование — H.264 (AMD AMF / NVIDIA NVENC / Intel QSV или libx264).</li>
+          <li>Длинные ролики не режутся по паузам, но тишина и звуки игры в начале и конце обрезаются по словам распознанной речи; итоговая длительность остаётся не меньше 8 минут.</li>
+          <li>Автосубтитры спокойного стиля вжигаются в видео; для длинных роликов создаётся яркая YouTube-обложка 1280×720 (без колонки чата, с вырезанным стримером и стикерами) и подпись по смыслу.</li>
+        </ul>
+      </div>
+      <div class="card help-card">
+        <h2>3. Цензура мата</h2>
+        <ul>
+          <li>Слова ищутся по расширенному словарю (русский + английский + латиница/транслит) в распознанной речи; добавлены производные с приставками (похуй, охуеть, распиздяй, долбоёб), хер/чмо/мразь/педик, blyat/pizdec/huy; на найденные интервалы накладывается тишина (по умолчанию) или «бип» 1 кГц.</li>
+          <li>Служебный шум Whisper (<code>*звук птиц*</code>, <code>[Музыка]</code>, ♪) отбрасывается до анализа речи, мата, субтитров и заголовков.</li>
+          <li>В названиях и описаниях мат маскируется: первая буква остаётся, остальные заменяются на <code>*</code>.</li>
+          <li>Свой список слов можно добавить в настройках; строка <code>re:шаблон</code> задаёт регулярное выражение.</li>
+        </ul>
+      </div>
+      <div class="card help-card">
+        <h2>4. Названия и подписи</h2>
+        <ul>
+          <li>LLM получает фрагмент стенограммы, сообщения чата, игру и причину выбора момента и возвращает заголовок, описание и хештеги.</li>
+          <li>Без LLM работают офлайн-шаблоны: фраза из чата, исходное название клипа, тип момента.</li>
+          <li>Заголовок проверяется на мат и уникальность в рамках задачи.</li>
+          <li>Шаблоны и промпт переделаны по реальным нарезкам Twitch: заголовок отражает суть/цитату/поворот, отсеивает мусорные фразы чата вроде «агатак» и «Aborto»; для реакций после поиска оригинала используется формат «<code>КАНАЛ СМОТРИТ: название видео</code>».</li>
+          <li>Смысловая подпись сохраняется вместе с видео: название, описание и теги записываются в метаданные MP4, рядом создаётся файл <code>*.description.txt</code>, а в карточке результата описание видно сразу и доступно кнопкой «Описание .txt».</li>
+          <li>Если длинный ролик — реакция на видео, приложение ищет оригинальный ролик с YouTube: сначала по ссылкам в чате, иначе поиском по запросу (из LLM, цитат в речи, темы или чата). Название, ссылка и канал записываются в <code>*.description.txt</code> и показываются в карточке как «Оригинал на YouTube».</li>
+        </ul>
+      </div>
+      <div class="card help-card">
+        <h2>5. GPU, субтитры и превью</h2>
+        <ul>
+          <li><strong>GPU-распознавание:</strong> whisper.cpp Vulkan (<code>tools\whisper-cpp</code>, модель <code>models\whisper.cpp\ggml-small.bin</code>). Настройка «Ускорение на видеокарте»: авто / только GPU / только CPU.</li>
+          <li><strong>GPU-кодирование:</strong> AMD AMF (<code>h264_amf</code>), NVIDIA NVENC, Intel Quick Sync; при недоступности — CPU (libx264).</li>
+          <li><strong>Автосубтитры:</strong> спокойный стиль — тёплый светлый текст, мягкая тень, плавное появление, без капса; шрифт выбирается в настройках, мат маскируется.</li>
+          <li><strong>Превью длинных видео:</strong> яркая обложка 1280×720 в стиле YouTube — выбирается выразительный кадр (и кадр с более крупным силуэтом), обрезается колонка чата; лицо стримера из веб-камеры вырезается из фона (rembg u2netp) в крупный стикер с белой обводкой, жёлтым свечением и тенью; исходная веб-камера аккуратно размывается и затемняется, а пустой фон заменяется мягким градиентом. Справа сверху никаких плашек и подписей канала нет; снизу — огромный заголовок (белый/жёлтый, обводка, тень, 3D) и тонкая рамка, без эмодзи, стрелок и лишнего декора. Модель u2netp (~4,4 МБ) скачивается при первом использовании; без неё обложка строится без вырезки. Показывается постером и кнопкой «Превью 1280×720».</li>
+          <li><strong>Черновик перед рендером:</strong> для длинных видео сначала показываются найденные окна с расшифровкой, причиной выбора, 2–3 вариантами названия и тремя кадрами обложки. Можно поправить название, описание, начало/конец по таймкоду VOD, выбрать кадр и только потом запустить рендер. Черновик можно отключить галочкой в форме запуска.</li>
+          <li><strong>Варианты обложек, главы и Shorts:</strong> у готового длинного ролика в карточке доступны «Пересобрать превью» и «Варианты обложки» (3 кадра на выбор). В описание автоматически добавляются главы с таймкодами, а при включённой галочке «Вертикальные Shorts» (или кнопке «Сделать Shorts» в карточке) создаются 1–2 вертикальных ролика 9:16 с субтитрами. Для новых длинных роликов сохраняются 2–3 варианта названия (LLM или офлайн).</li>
+          <li><strong>Очередь и безопасность:</strong> фоновые задачи выполняются по одной, их статусы видны в панели очереди; в истории есть поиск, копирование описания, переименование файлов под название. Локальный сервер принимает запросы только с localhost и отклоняет запросы с чужих Origin/Referer.</li>
+        </ul>
+      </div>
+      <div class="card help-card">
+        <h2>Что нужно для работы</h2>
+        <ul>
+          <li>Python-окружение, ffmpeg, Vulkan-сборка whisper.cpp и модель ggml-small уже установлены.</li>
+          <li>API-ключи Twitch <strong>не требуются</strong>: используется тот же публичный GraphQL-интерфейс, что и у веб-плеера Twitch.</li>
+          <li>Нужен прямой доступ к Twitch. Приложение не использует VPN/прокси и не обходит блокировки.</li>
+          <li>LLM опциональна; модели Whisper работают офлайн. Без ключа LLM заголовки и темы генерируются по офлайн-шаблонам.</li>
+        </ul>
+      </div>
+      <div class="card help-card">
+        <h2>Ограничения</h2>
+        <ul>
+          <li>VOD с отключённым чатом или удалённые VOD проанализировать нельзя — используйте клипы канала.</li>
+          <li>Закрытые/платные VOD и контент с возрастными ограничениями могут не скачаться без входа в аккаунт.</li>
+          <li>Донаты определяются по сообщениям чата и упоминаниям в речи: если алерт не попал ни туда, ни туда, он не будет распознан.</li>
+          <li>Распознавание речи может ошибаться на музыке, криках и сильных помехах.</li>
+          <li>Поиск оригинального видео работает только при прямом доступе к YouTube. Если ссылки в чате нет, а YouTube недоступен или уверенного совпадения не нашлось — ролик сохраняется без подписи «Оригинал на YouTube».</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="card help-paths">
+      <h2>Где лежат файлы</h2>
+      <div class="path-row"><span>Готовые клипы</span><code id="help-output-path">output</code></div>
+      <div class="path-row"><span>Настройки</span><code>settings.json</code></div>
+      <div class="path-row"><span>История</span><code>data\history\history.json</code></div>
+      <div class="path-row"><span>Временные файлы</span><code>data\cache\work</code></div>
+      <div class="help-actions">
+        <button type="button" class="btn" id="open-output-help">Открыть папку с клипами</button>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <span>StreamCutter v{{ version }} · локальное приложение для автонарезок</span>
+    <span id="footer-output"></span>
+  </footer>
+</main>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

@@ -1,0 +1,164 @@
+# -*- coding: utf-8 -*-
+"""Анализ громкости/реакций по звуку: стриминговый декод в 8 кГц и поиск пиков."""
+from __future__ import annotations
+
+import math
+import subprocess
+from array import array
+from typing import List, Optional, Sequence, Tuple
+
+from .config import ffmpeg_exe
+
+
+def _rms_scores(chunks: Sequence[bytes], sample_rate: int, frame_sec: float) -> List[Tuple[float, float]]:
+    """Считает RMS по фрагментам и возвращает [(время_центра, rms), ...]."""
+    out: List[Tuple[float, float]] = []
+    total_samples = 0
+    for raw in chunks:
+        if not raw:
+            continue
+        try:
+            import numpy as np  # type: ignore
+            arr = np.frombuffer(raw, dtype=np.int16).astype("float32")
+            rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
+            n = int(arr.size)
+        except Exception:  # noqa: BLE001
+            samples = array("h")
+            samples.frombytes(raw)
+            n = len(samples)
+            if n == 0:
+                continue
+            rms = math.sqrt(sum(float(v) * float(v) for v in samples) / n)
+        t = (total_samples + n / 2.0) / float(sample_rate or 8000)
+        total_samples += n
+        out.append((t, rms))
+    return out
+
+
+def detect_peaks_from_rms(rms_values: Sequence[Tuple[float, float]], threshold_factor: float = 1.45) -> List[dict]:
+    """Выделяет громкие участки относительно медианного уровня."""
+    if not rms_values:
+        return []
+    vals = sorted(v for _, v in rms_values)
+    median = vals[len(vals) // 2]
+    mean = sum(vals) / float(len(vals))
+    # Тихий фон: порог чуть выше медианы и среднего.
+    baseline = max(60.0, median, mean * 0.75)
+    dyn = sorted(v for _, v in rms_values)
+    p90 = dyn[int(len(dyn) * 0.9)] if dyn else baseline
+    threshold = max(baseline * float(threshold_factor), p90 * 0.9)
+    if threshold <= 1.0:
+        return []
+    peaks: List[dict] = []
+    cur_s = None
+    cur_e = None
+    cur_max = 0.0
+    for t, val in rms_values:
+        if val >= threshold:
+            if cur_s is None:
+                cur_s = t
+            cur_e = t
+            cur_max = max(cur_max, val)
+        elif cur_s is not None:
+            peaks.append((cur_s, cur_e, cur_max))
+            cur_s = None
+            cur_max = 0.0
+    if cur_s is not None:
+        peaks.append((cur_s, cur_e, cur_max))
+    top = max((v for _, v in rms_values), default=1.0) or 1.0
+    out: List[dict] = []
+    for s, e, mx in peaks:
+        out.append({
+            "start": round(max(0.0, s), 2),
+            "end": round(max(s, e), 2),
+            "time": round((s + e) / 2.0, 2),
+            "score": round(max(0.05, min(1.0, (mx - baseline) / max(1.0, top - baseline))), 3),
+        })
+    return out
+
+
+def analyze_audio_energy(
+    video_path,
+    frame_sec: float = 0.5,
+    sample_rate: int = 8000,
+    keep: Optional[Sequence[Tuple[float, float]]] = None,
+    log=None,
+) -> List[dict]:
+    """Потоково декодирует звук и возвращает громкие участки.
+
+    Если передан keep (склейка исходного таймлайна), пики пересчитываются в финальный таймлайн.
+    """
+    ff = ffmpeg_exe()
+    if not ff:
+        return []
+    frame_bytes = max(2, int(sample_rate * frame_sec) * 2)
+    cmd = [
+        ff, "-v", "error", "-i", str(video_path), "-vn", "-ac", "1",
+        "-ar", str(int(sample_rate)), "-f", "s16le", "-",
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except Exception as exc:  # noqa: BLE001
+        if log:
+            try:
+                log(f"Анализ звука недоступен: {exc}", "debug")
+            except Exception:
+                pass
+        return []
+    chunks: List[bytes] = []
+    try:
+        while True:
+            buf = proc.stdout.read(frame_bytes)
+            if not buf:
+                break
+            if len(buf) % 2:
+                buf += b"\x00"
+            chunks.append(buf)
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=15)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    if proc.returncode not in (0, None):
+        return []
+    peaks = detect_peaks_from_rms(_rms_scores(chunks, sample_rate, frame_sec))
+    if not keep:
+        return peaks
+    # Пересчёт исходных пиков в финальный таймлайн склейки.
+    mapped: List[dict] = []
+    offset = 0.0
+    ranges = [(float(s), float(e)) for s, e in keep if float(e) > float(s)]
+    for s, e in ranges:
+        for pk in peaks:
+            lo = max(s, float(pk["start"]))
+            hi = min(e, float(pk["end"]))
+            if hi <= lo:
+                continue
+            mapped.append({
+                "start": round(offset + lo - s, 2),
+                "end": round(offset + hi - s, 2),
+                "time": round(offset + (lo + hi) / 2.0 - s, 2),
+                "score": pk["score"],
+            })
+        offset += e - s
+    return mapped
+
+
+def score_window(peaks: Sequence[dict], start: float, end: float) -> float:
+    """Максимальная сила реакции внутри окна."""
+    best = 0.0
+    for pk in peaks or []:
+        try:
+            a, b = float(pk.get("start", 0.0)), float(pk.get("end", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if b >= start and a <= end:
+            best = max(best, float(pk.get("score") or 0.0))
+    return best

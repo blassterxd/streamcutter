@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+settings.json
+tools/ffmpeg/
+tools/whisper-cpp/
+tools/*.zip
+models/
+output/
+data/cache/
+data/history/
+data/drafts/
+data/imports/
+data/feedback.json
+data/reference_sets.json
+data/export_templates.json
+*.tmp
