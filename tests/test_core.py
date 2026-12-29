@@ -2779,6 +2779,51 @@ class CoverSttAutoEditTests(unittest.TestCase):
         self.assertNotIn("loudnorm", editor_src)
 
 
+class CoverCompositionV2Tests(unittest.TestCase):
+    def test_reframe_without_webcam_and_portrait_fallback(self):
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest("Pillow не установлен")
+        from clipper import thumbnails
+
+        img = Image.new("RGB", (thumbnails.W, thumbnails.H), (40, 80, 120))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([10, 10, 160, 160], fill=(230, 180, 150))
+        reframed = thumbnails._reframe_avoiding_webcam(img, (40, 30, 80, 80))
+        self.assertEqual(reframed.size, (thumbnails.W, thumbnails.H))
+        card = thumbnails._make_portrait_card(img, (40, 30, 80, 80))
+        self.assertIsNotNone(card)
+        self.assertEqual(card.mode, "RGBA")
+        self.assertGreater(card.height, 360)
+
+    def test_long_titles_follow_popular_formats(self):
+        from clipper import titles
+        from clipper.profanity import ProfanityFilter
+
+        pf = ProfanityFilter("")
+        reaction = titles.fallback_long_bundle({
+            "channel": "stintik", "channel_display": "Stintik", "kind": "long",
+            "game": "Just Chatting", "top_phrase": "", "duration_minutes": 12,
+            "wpm": 110, "words_count": 900,
+            "transcript": "Сейчас смотрим видео, называется «Гарри Поттер и философский камень». Гарри Поттер попал в Хогвартс!",
+        }, pf)
+        self.assertTrue(reaction["title"].startswith("STINTIK СМОТРИТ:"), reaction["title"])
+        self.assertIn("Гарри Поттер", reaction["title"])
+        self.assertIn("Гарри Поттер", reaction["source_query"])
+        self.assertLessEqual(len(reaction["cover_title"].split()), 4)
+        story = titles.fallback_long_bundle({
+            "channel": "lagoda1337", "channel_display": "lagoda1337", "kind": "long",
+            "game": "Just Chatting", "top_phrase": "", "duration_minutes": 20,
+            "wpm": 112, "words_count": 1400,
+            "transcript": "10 миллионов рублей рассчитывается за квартиру. У тебя была студия 20 квадратных метров за 20 миллионов.",
+        }, pf)
+        self.assertTrue(story["title"].startswith("LAGODA1337 РАССКАЗАЛ:"), story["title"])
+        self.assertIn("10 миллионов", story["title"])
+        self.assertTrue(story["title_variants"])
+        self.assertNotIn("История со стрима", story["title"])
+
+
 class LongSubtitlesUiTests(unittest.TestCase):
     def test_long_mode_disables_auto_subtitles_by_default(self):
         root = Path(__file__).resolve().parents[1]

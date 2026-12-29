@@ -510,11 +510,11 @@ def _interest_score(img) -> float:
     return score
 
 
-def _expression_score(img) -> dict:
+def _expression_score(img, face=None) -> dict:
     """Бонус за крупное лицо и открытый рот/эмоцию (эвристика без новых зависимостей)."""
     out = {"score": 0.0, "face_area": 0.0, "mouth": 0.0, "faces": 0}
     cascade = _get_face_cascade()
-    if cascade is None:
+    if cascade is None and face is None:
         return out
     try:
         import cv2
@@ -522,14 +522,18 @@ def _expression_score(img) -> dict:
 
         arr = np.asarray(img.convert("RGB"))[:, :, ::-1]
         gray = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
-        faces = cascade.detectMultiScale(
-            gray, scaleFactor=1.1, minNeighbors=4,
-            minSize=(36, 36), maxSize=(440, 440),
-        )
-        if faces is None or len(faces) == 0:
-            return out
-        x, y, w, h = max((list(f) for f in faces), key=lambda f: f[2] * f[3])
-        out["faces"] = int(len(faces))
+        if face is not None:
+            x, y, w, h = [int(v) for v in face]
+            out["faces"] = 1
+        else:
+            faces = cascade.detectMultiScale(
+                gray, scaleFactor=1.1, minNeighbors=4,
+                minSize=(36, 36), maxSize=(440, 440),
+            )
+            if faces is None or len(faces) == 0:
+                return out
+            x, y, w, h = max((list(f) for f in faces), key=lambda f: f[2] * f[3])
+            out["faces"] = int(len(faces))
         face_area = float(w * h) / float(max(1, W * H))
         out["face_area"] = round(face_area, 4)
         mouth = gray[int(y + h * 0.62):int(y + h * 0.96), int(x + w * 0.22):int(x + w * 0.78)]
@@ -617,7 +621,7 @@ def _get_rembg_session():
 
 
 def _pick_corner_face(img):
-    """Ищет лицо стримера в угловой веб-камере (не лица из игры в центре)."""
+    """Ищет лицо стримера у бокового края; мелкие лица ищет по углам в 2× увеличении."""
     cascade = _get_face_cascade()
     if cascade is None:
         return None
@@ -627,23 +631,41 @@ def _pick_corner_face(img):
         arr = np.asarray(img.convert("RGB"))[:, :, ::-1]
         gray = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
         h_img, w_img = gray.shape[:2]
-        faces = cascade.detectMultiScale(
+        detected = cascade.detectMultiScale(
             gray, scaleFactor=1.1, minNeighbors=4,
             minSize=(28, 28), maxSize=(230, 230),
         )
+        faces = list(detected) if detected is not None else []
+        if not faces:
+            regions = [
+                (0, 0, int(w_img * 0.42), int(h_img * 0.58)),
+                (int(w_img * 0.58), 0, w_img, int(h_img * 0.58)),
+                (0, int(h_img * 0.42), int(w_img * 0.42), h_img),
+                (int(w_img * 0.58), int(h_img * 0.42), w_img, h_img),
+            ]
+            for rx0, ry0, rx1, ry1 in regions:
+                if rx1 - rx0 < 40 or ry1 - ry0 < 40:
+                    continue
+                crop = gray[ry0:ry1, rx0:rx1]
+                up = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+                sub = cascade.detectMultiScale(
+                    up, scaleFactor=1.1, minNeighbors=3,
+                    minSize=(42, 42), maxSize=(420, 420),
+                )
+                for fx, fy, fw, fh in (list(sub) if sub is not None else []):
+                    faces.append((rx0 + fx / 2.0, ry0 + fy / 2.0, fw / 2.0, fh / 2.0))
     except Exception:
         return None
     best = None
     for face in faces:
         x, y, w, h = [int(v) for v in face]
-        if w < 24 or h < 24:
+        if w < 22 or h < 22:
             continue
         cx, cy = x + w / 2.0, y + h / 2.0
         side_dist = min(cx, w_img - cx) / float(w_img)
         vert_dist = min(cy, h_img - cy) / float(h_img)
-        # Вебкамера обычно у бокового края: лицо может быть и не в самом углу
-        # (например, справа на высоте 40% кадра), но не в центре игрового экрана.
-        if side_dist > 0.30 or vert_dist > 0.55:
+        # Вебкамера обычно у бокового края: не берём лица из центра игры.
+        if side_dist > 0.33 or vert_dist > 0.55:
             continue
         score = side_dist * 1.4 + vert_dist - 0.03 * w
         if best is None or score < best[0]:
@@ -812,14 +834,14 @@ def _trim_alert_banners(crop):
         return crop, 0, 0, 0, 0
 
 
-def _extract_streamer_cutout(img, log: LogFn = None):
+def _extract_streamer_cutout(img, log: LogFn = None, face=None):
     """Вырезает стримера из веб-камеры (rembg u2netp). None — если не получилось."""
     try:
         import cv2
         import numpy as np
     except Exception:
         return None
-    face = _pick_corner_face(img)
+    face = face or _pick_corner_face(img)
     if not face:
         return None
     session = _get_rembg_session()
@@ -887,8 +909,31 @@ def _extract_streamer_cutout(img, log: LogFn = None):
             opaque_ratio = float(np.mean(al > 40))
             border = np.concatenate([al[0, :], al[-1, :], al[:, 0], al[:, -1]])
             border_ratio = float(np.mean(border > 40))
-            if opaque_ratio > 0.82 and border_ratio > 0.65:
+            if opaque_ratio > 0.70 or (opaque_ratio > 0.62 and border_ratio > 0.45):
                 return None
+            # Маска должна реально захватывать лицо, а не только фон веб-камеры.
+            fx0 = int((x - x0) - bbox[0] + w * 0.15)
+            fx1 = int((x - x0) - bbox[0] + w * 0.85)
+            fy0 = int((y - y0) - bbox[1] + h * 0.12)
+            fy1 = int((y - y0) - bbox[1] + h * 0.88)
+            fx0, fx1 = max(0, fx0), min(al.shape[1], fx1)
+            fy0, fy1 = max(0, fy0), min(al.shape[0], fy1)
+            if fx1 > fx0 and fy1 > fy0:
+                face_cov = float(np.mean(al[fy0:fy1, fx0:fx1] > 40))
+                if face_cov < 0.45:
+                    return None
+            # В вырезке должно быть само лицо, а не только фон веб-камеры/мебель.
+            cascade = _get_face_cascade()
+            if cascade is not None:
+                cut_rgb = cut.convert("RGB")
+                cut_arr = np.asarray(cut_rgb)[:, :, ::-1]
+                cut_gray = cv2.cvtColor(cut_arr, cv2.COLOR_BGR2GRAY)
+                found = cascade.detectMultiScale(
+                    cut_gray, scaleFactor=1.05, minNeighbors=3,
+                    minSize=(20, 20), maxSize=(360, 360),
+                )
+                if found is None or len(found) == 0:
+                    return None
     except Exception:
         pass
     return cut, (x0, y0, x1, y1)
@@ -940,6 +985,89 @@ def _cover_webcam(img, rect):
     return base.convert("RGB")
 
 
+def _reframe_avoiding_webcam(img, face):
+    """Убирает веб-камеру из фона: обрезает кадр со стороны лица и снова приводит к 16:9."""
+    from PIL import Image
+
+    if not face:
+        return img
+    try:
+        x, y, w, h = [float(v) for v in face]
+    except (TypeError, ValueError):
+        return img
+    cx = x + w / 2.0
+    if cx < W * 0.5:
+        cut_x = int(min(W * 0.44, max(W * 0.16, x + w * 2.3 + 14)))
+        box = (cut_x, 0, W, H)
+    else:
+        cut_x = int(max(W * 0.56, min(W * 0.84, x - w * 1.3 - 14)))
+        box = (0, 0, cut_x, H)
+    crop = img.crop(box)
+    cw, ch = crop.size
+    if cw < 60 or ch < 60:
+        return img
+    scale = max(W / float(cw), H / float(ch))
+    crop = crop.resize((max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))), Image.LANCZOS)
+    x0 = max(0, (crop.width - W) // 2)
+    y0 = max(0, (crop.height - H) // 2)
+    return crop.crop((x0, y0, x0 + W, y0 + H))
+
+
+def _make_portrait_card(img, face):
+    """Запасной вариант, если вырезка не удалась: крупная портретная карточка стримера."""
+    from PIL import Image, ImageDraw, ImageFilter, ImageEnhance
+
+    if not face:
+        return None
+    try:
+        x, y, w, h = [float(v) for v in face]
+    except (TypeError, ValueError):
+        return None
+    cx, cy = x + w / 2.0, y + h / 2.0
+    half_w = max(w * 1.9, h * 1.35)
+    left = max(0, int(cx - half_w))
+    right = min(W, int(cx + half_w))
+    top = max(0, int(y - h * 0.7))
+    bottom = min(H, int(y + h + h * 2.0))
+    if right - left < 40 or bottom - top < 40:
+        return None
+    crop = img.crop((left, top, right, bottom))
+    target_w, target_h = 330, 400
+    cw, ch = crop.size
+    scale = max(target_w / float(cw), target_h / float(ch))
+    crop = crop.resize((max(1, int(cw * scale)), max(1, int(ch * scale))), Image.LANCZOS)
+    x0 = max(0, (crop.width - target_w) // 2)
+    y0 = max(0, (crop.height - target_h) // 2)
+    crop = crop.crop((x0, y0, x0 + target_w, y0 + target_h))
+    try:
+        crop = ImageEnhance.Sharpness(crop).enhance(1.18)
+    except Exception:
+        pass
+
+    pad = 26
+    cw, ch = target_w + pad * 2, target_h + pad * 2
+    mask = Image.new("L", (target_w, target_h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, target_w - 1, target_h - 1], radius=30, fill=255)
+    shadow_mask = Image.new("L", (cw, ch), 0)
+    shadow_mask.paste(mask, (pad + 8, pad + 12))
+    shadow_mask = shadow_mask.filter(ImageFilter.GaussianBlur(10))
+    canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    shadow = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    shadow.putalpha(shadow_mask.point(lambda p: int(p * 0.72)))
+    canvas.alpha_composite(shadow)
+    portrait = crop.convert("RGBA")
+    portrait.putalpha(mask)
+    canvas.alpha_composite(portrait, (pad, pad))
+    border = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(border)
+    bd.rounded_rectangle(
+        [pad, pad, pad + target_w - 1, pad + target_h - 1],
+        radius=30, outline=(255, 255, 255, 242), width=7,
+    )
+    canvas.alpha_composite(border)
+    return canvas.rotate(-2.5, resample=Image.BICUBIC, expand=True)
+
+
 def _make_streamer_sticker(cutout, accent=_AMBER, max_height: float = 400.0, max_width: float = 360.0):
     """Стикер как на YouTube-превью: белая обводка, цветное свечение, тень, наклон."""
     from PIL import Image, ImageFilter
@@ -949,6 +1077,10 @@ def _make_streamer_sticker(cutout, accent=_AMBER, max_height: float = 400.0, max
     scale = max(0.30, scale)
     nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
     cut = cutout.resize((nw, nh), Image.LANCZOS)
+    try:
+        cut = cut.filter(ImageFilter.UnsharpMask(radius=1.2, percent=110, threshold=2))
+    except Exception:
+        pass
     pad = 30
     cw, ch = nw + pad * 2, nh + pad * 2
     alpha = cut.getchannel("A")
@@ -1216,6 +1348,8 @@ def _draw_text_block(
     max_height: int = 396,
     max_lines: int = 3,
     max_size: int = 200,
+    align: str = "center",
+    left_margin: int = 50,
 ) -> dict:
     """Крупный заголовок внизу: белые/жёлтые строки с обводкой."""
     from PIL import Image, ImageDraw, ImageFont
@@ -1224,6 +1358,7 @@ def _draw_text_block(
     upper = title.upper()
     max_width = int(max_width or (W - 110))
     center_x = int(center_x or (W // 2))
+    align = str(align or "center").lower()
     font, lines, line_step, size = _fit_title(
         draw, upper, font_path, max_width, max_height,
         max_lines=max_lines, max_size=max_size,
@@ -1251,12 +1386,17 @@ def _draw_text_block(
         layers.append(layer)
 
     block_h = line_step * len(layers)
-    block_top = H - 44 - block_h
+    block_top = H - 40 - block_h
     multi = len(layers) > 1
     for i, layer in enumerate(layers):
         cy = block_top + line_step * i + line_step // 2
-        cx = center_x + ((-26 if i % 2 == 0 else 26) if multi else 0)
-        _paste_rgba(img, layer, cx - layer.width // 2, cy - layer.height // 2)
+        if align == "left":
+            bbox = layer.getbbox() or (0, 0, layer.width, layer.height)
+            px = int(left_margin) - int(bbox[0])
+            _paste_rgba(img, layer, px, cy - layer.height // 2 + 10)
+        else:
+            cx = center_x + ((-26 if i % 2 == 0 else 26) if multi else 0)
+            _paste_rgba(img, layer, cx - layer.width // 2, cy - layer.height // 2)
     return {
         "font": font, "lines": lines, "line_step": line_step, "size": size,
         "block_top": block_top, "block_h": block_h,
@@ -1284,6 +1424,20 @@ def _darken_bottom(img):
         else:
             a = int(232 * ((v - 0.30) / 0.70) ** 1.25)
         grad.putpixel((0, y), a)
+    overlay = Image.new("RGBA", (W, H), _DARK + (255,))
+    overlay.putalpha(grad.resize((W, H)))
+    return Image.alpha_composite(img, overlay)
+
+
+def _darken_left(img):
+    """Лёгкое затемнение левой части под заголовок, чтобы текст читался на любом фоне."""
+    from PIL import Image
+
+    grad = Image.new("L", (W, 1))
+    for x in range(W):
+        v = x / float(max(1, W))
+        a = int(205 * max(0.0, 1.0 - v / 0.58) ** 1.15) if v < 0.58 else 0
+        grad.putpixel((x, 0), a)
     overlay = Image.new("RGBA", (W, H), _DARK + (255,))
     overlay.putalpha(grad.resize((W, H)))
     return Image.alpha_composite(img, overlay)
@@ -1346,7 +1500,8 @@ def make_long_preview(
             chat_region = _detect_chat_region(raw)
             prepared = _prepare_frame(raw, chat_region)
             score = float(_interest_score(prepared))
-            expression = _expression_score(prepared)
+            face = _pick_corner_face(prepared)
+            expression = _expression_score(prepared, face=face)
             score += 55.0 * float(expression.get("score") or 0.0)
             chrome_factor = _chrome_penalty(prepared)
             if chrome_factor < 1.0:
@@ -1371,6 +1526,7 @@ def make_long_preview(
                 "chat": chat_region,
                 "alert": alert,
                 "expression": expression,
+                "face": face,
             })
         if not candidates:
             _log(log, "Превью: не удалось взять кадр из видео", "warn")
@@ -1387,7 +1543,7 @@ def make_long_preview(
             if float(cand["score"]) < top_score * 0.70:
                 continue
             try:
-                res = _extract_streamer_cutout(cand["img"], log=log)
+                res = _extract_streamer_cutout(cand["img"], log=log, face=cand.get("face"))
             except Exception as e:  # noqa: BLE001
                 _log(log, f"Превью: вырезка стримера не удалась ({e})", "debug")
                 res = None
@@ -1409,54 +1565,75 @@ def make_long_preview(
         _log(log, f"Превью: выбран кадр на {best['time']:.1f} с (выразительность {best['score']:.1f}{expr_txt}{chat_txt}{alert_txt})")
         _log(log, f"Превью: заголовок обложки — «{clean_title}»")
 
-        base_frame = best["img"]
+        source_frame = best["img"]
+        best_face = best.get("face") or _pick_corner_face(source_frame)
+        base_frame = source_frame
         if alert_best and alert_best.get("boxes") and float(alert_best.get("score") or 0) > 0.15:
             try:
                 base_frame = _remove_alert_overlay(base_frame, alert_best)
                 _log(log, f"Превью: донат-плашка убрана с кадра ({len(alert_best.get('boxes') or [])} обл.)")
             except Exception as e:  # noqa: BLE001
                 _log(log, f"Превью: не удалось убрать плашку ({e})", "debug")
+
+        portrait = None
+        if cutout_img is None and best_face is not None:
+            try:
+                portrait = _make_portrait_card(source_frame, best_face)
+            except Exception as e:  # noqa: BLE001
+                _log(log, f"Превью: портрет стримера не создан ({e})", "debug")
+                portrait = None
+
         plain_bg = False
+        reframed = False
         if cutout_img is not None and _is_plain_frame(base_frame):
             plain_bg = True
             base_frame = _brand_backdrop()
-        elif best_webcam_rect is not None and cutout_img is not None:
+        elif best_face is not None:
+            try:
+                candidate_frame = _reframe_avoiding_webcam(base_frame, best_face)
+                if candidate_frame is not base_frame:
+                    base_frame = candidate_frame
+                    reframed = True
+                    _log(log, "Превью: фон перекадрирован без веб-камеры")
+            except Exception as e:  # noqa: BLE001
+                _log(log, f"Превью: не удалось перекадрировать фон ({e})", "debug")
+        if not reframed and not plain_bg and best_webcam_rect is not None and cutout_img is not None:
             try:
                 base_frame = _cover_webcam(base_frame, best_webcam_rect)
             except Exception as e:  # noqa: BLE001
                 _log(log, f"Превью: не удалось закрыть веб-камеру ({e})", "debug")
         img = base_frame.convert("RGBA") if plain_bg else _apply_color_grade(base_frame).convert("RGBA")
+        img = _darken_left(img)
         img = _darken_bottom(img)
 
         sticker = None
         if cutout_img is not None:
             try:
-                sticker = _make_streamer_sticker(cutout_img, max_height=292.0, max_width=292.0)
+                sticker = _make_streamer_sticker(cutout_img, max_height=430.0, max_width=440.0)
             except Exception as e:  # noqa: BLE001
                 _log(log, f"Превью: стикер стримера не создан ({e})", "debug")
                 sticker = None
             else:
                 _log(log, f"Превью: стример вырезан из фона ({cutout_img.width}×{cutout_img.height})")
+        character = sticker if sticker is not None else portrait
+        if character is not None:
+            sx = W - character.width - 2
+            sy = H - character.height - 4
+            _paste_rgba(img, character, sx, max(4, sy))
+        elif portrait is not None:
+            _paste_rgba(img, portrait, W - portrait.width - 12, H - portrait.height - 6)
 
         font_path = _find_font(_TITLE_FONT_FILES)
+        title_width = 760 if character is not None else W - 150
         layout = _draw_text_block(
             img, clean_title, font_path,
-            max_width=W - 170, center_x=W // 2, max_height=238,
-            max_lines=2, max_size=132,
+            max_width=title_width, max_height=310,
+            max_lines=2, max_size=148, align="left", left_margin=50,
         )
-        if sticker is not None:
-            avail = max(150, int(layout["block_top"]) - 100)
-            if sticker.height > avail:
-                ratio = max(0.45, avail / float(sticker.height))
-                sticker = sticker.resize(
-                    (max(1, int(sticker.width * ratio)), max(1, int(sticker.height * ratio))),
-                    Image.LANCZOS,
-                )
-            sx = W - sticker.width - 18
-            sy = max(94, int(layout["block_top"]) - sticker.height - 14)
-            _paste_rgba(img, sticker, sx, sy)
+        if character is not None:
+            _log(log, "Превью: композиция — заголовок слева, стример справа")
 
-        # Плашку/подпись канала справа сверху не добавляем — только стикер, заголовок и рамка.
+        # Плашку/подпись канала справа сверху не добавляем — только стример, заголовок и рамка.
         img = _draw_frame(img)
 
         img.convert("RGB").save(out_path, "JPEG", quality=93, optimize=True)

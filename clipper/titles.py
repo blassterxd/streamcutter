@@ -374,19 +374,20 @@ def generate_bundle(
 # Длинные видео: тема + заголовок (истории, реакции на видео, обсуждения)
 # ---------------------------------------------------------------------------
 LONG_SYSTEM_PROMPT = """Ты — редактор длинных видео с Twitch (нарезки на YouTube: истории, реакции, обсуждения).
-Тебе дают стенограмму длинного фрагмента стрима и статистику. Придумай заголовок как у популярных нарезок стримеров: конкретный и цепляющий.
+Тебе дают стенограмму длинного фрагмента стрима и статистику. Придумай заголовок как у популярных нарезок стримеров: конкретный, короткий и цепляющий, как у звёзд YouTube (без обмана и без пустых штампов).
 Определи:
 - kind: "story" — стример рассказывает историю или что-то объясняет; "reaction" — смотрит видео/ролик и реагирует; "topic" — обсуждение, разговор, другой формат;
 - topic: главную тему фрагмента коротко (3–7 слов), по сути, без мусорных фраз и междометий;
-- title (на русском до 70 символов, без мата, оскорблений, эмодзи и обмана):
-  * reaction — назови, что именно смотрит стример: «{СТРИМЕР} СМОТРИТ: <название/суть видео>», «РЕАКЦИЯ НА <видео>», можно с яркой цитатой/поворотом;
-  * story — конкретная завязка или поворот: «История про …», «{СТРИМЕР} рассказал, как …»;
-  * topic — суть разговора/события, а не «обсуждение» или «новое со стрима»;
-  * хорошие приёмы: цифра/факт, вопрос, цитата в «…», «и вот что произошло»; запрещены пустые штампы вроде «жёсткий момент» и «смотрим видео» без конкретики;
+- title (на русском до 75 символов, без мата, оскорблений, эмодзи и обмана):
+  * reaction — обязательно формат «{СТРИМЕР} СМОТРИТ: <что именно смотрит / название ролика или его суть>». Если известно название оригинала — используй его, а не общие слова «видео»/«ролик»;
+  * story — формат «{СТРИМЕР} РАССКАЗАЛ: <конкретная завязка или поворот>» или яркая цитата в «…» + «— {СТРИМЕР}»;
+  * topic — формат «{СТРИМЕР} ОБСУЖДАЕТ: <суть разговора/события>» или конкретная тема + «| {СТРИМЕР}»;
+  * хорошие приёмы: цифра/сумма/факт, вопрос, цитата, «впервые», «никогда», «как …»; запрещены общие фразы вроде «история со стрима», «жёсткий момент», «смотрим видео» без конкретики и обрубки слов;
+  * не начинай с «Короче», «Ну», «Вот», «Слушай», «Сегодня»;
 - cover_title: очень короткий заголовок для обложки — 2–4 слова, до 28 символов, самое цепкое и понятное: цифра, сумма, вопрос или суть истории; без кавычек, эмодзи и мата;
 - description: 1–2 предложения описания;
 - hashtags: 3–5 хештегов;
-- source_query: если стример смотрит видео с YouTube и из стенограммы понятно, какое именно — название этого ролика или короткий поисковый запрос для YouTube (до 100 символов); иначе пустая строка.
+- source_query: если стример смотрит видео с YouTube и из стенограммы понятно, какое именно — название этого ролика или короткий поисковый запрос для YouTube (до 100 символов); иначе пустая строка;
 - titles: 2–3 разных варианта заголовка (первый — основной), чтобы можно было выбрать лучший;
 Ответь строго JSON-объектом вида:
 {"kind": "story", "topic": "...", "title": "...", "titles": ["...", "..."], "cover_title": "...", "description": "...", "hashtags": ["#...", "#..."], "source_query": ""}"""
@@ -725,55 +726,100 @@ def make_cover_title(raw: str, pf: Optional[ProfanityFilter] = None, max_chars: 
     return short if short != "Название" else ""
 
 
+_GENERIC_TOPIC_RE = re.compile(
+    r"^(?:сейчас\s+)?(?:смотрим|включаю|включил|показываю|покажу|обсуждаем|реакция)\b|"
+    r"^(?:история\s+со\s+стрима|обсуждение\s+на\s+стриме|нарезка\s+со\s+стрима)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_source_title(transcript: str) -> str:
+    """Пытается найти в стенограмме название ролика/фильма, который смотрит стример."""
+    text = _clean(transcript or "")
+    if not text:
+        return ""
+    patterns = (
+        r"(?:видео|ролик|фильм|клип|выпуск|мультфильм)\s+(?:называется|под\s+названием|—|–|-|:)\s*[«\"']([^»\"']{4,55})[»\"']",
+        r"(?:смотрим|смотрите|включаю|включил|включаем|показываю|покажу)\s+(?:видео|ролик|фильм|клип|выпуск)?\s*[«\"']([^»\"']{4,55})[»\"']",
+        r"[«\"]([^»\"]{6,48})[»\"]",
+    )
+    for pat in patterns:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            val = _clean(m.group(1)).strip(" .,;:—-")
+            if val:
+                return val[:60]
+    return ""
+
+
 def fallback_long_bundle(context: dict, pf: ProfanityFilter) -> dict:
     channel = _clean(context.get("channel_display") or context.get("channel") or "Twitch")
+    ch_up = channel.upper()
     kind = classify_long_kind(context)
     transcript = context.get("transcript") or ""
-    top_headlines = _best_headlines(transcript, pf, max_len=86, limit=4)
+    top_headlines = _best_headlines(transcript, pf, max_len=86, limit=5)
     topic = top_headlines[0] if top_headlines else ""
     phrase = _meaningful_phrase(context.get("top_phrase") or "", pf, 6, 44)
+    source_title = _extract_source_title(transcript) if kind == "reaction" else ""
+    if kind == "reaction":
+        if not topic or _GENERIC_TOPIC_RE.search(topic):
+            topic = source_title or phrase or topic
+    if not topic:
+        topic = phrase
     minutes = float(context.get("duration_minutes") or 0)
 
-    def fit(text: str) -> str:
-        return sanitize_title(text, pf, 88)
+    def fit(text: str, max_len: int = 88) -> str:
+        return sanitize_title(text, pf, max_len)
 
-    if kind == "reaction":
-        subject = topic or phrase
-        if subject:
-            title = fit(f"{channel.upper()} СМОТРИТ: {subject}")
-        else:
-            title = fit(f"{channel} смотрит видео — реакция")
-    else:
-        title = fit(_compose_headline_title(topic, channel, 88)) if topic else ""
-        if not title and phrase:
-            title = fit(_compose_headline_title(phrase, channel, 88))
-        if not title:
-            base = "История со стрима" if kind == "story" else "Обсуждение на стриме"
-            title = fit(f"{base} | {channel}")
-    if not title:
-        title = fit(f"Нарезка со стрима {channel}")
+    def add_variant(items: List[str], text: str) -> None:
+        t = fit(text)
+        if t and t.casefold() not in {x.casefold() for x in items}:
+            items.append(t)
 
     variants: List[str] = []
-    for v in [title]:
-        if v and v.casefold() not in {x.casefold() for x in variants}:
-            variants.append(v)
-    for alt in top_headlines[1:]:
-        if len(variants) >= 3:
-            break
-        cand = _compose_headline_title(alt, channel, 88)
-        if kind == "reaction":
-            cand = f"{channel.upper()} СМОТРИТ: {alt}"
-        cand = fit(cand)
-        if cand and cand.casefold() not in {x.casefold() for x in variants}:
-            variants.append(cand)
-    if len(variants) < 2 and phrase:
-        cand = fit(_compose_headline_title(phrase, channel, 88))
-        if cand and cand.casefold() not in {x.casefold() for x in variants}:
-            variants.append(cand)
-    if len(variants) < 2 and topic:
-        cand = fit(f"«{topic}» — {channel}")
-        if cand and cand.casefold() not in {x.casefold() for x in variants}:
-            variants.append(cand)
+    if kind == "reaction":
+        subject = source_title or phrase or topic
+        if subject:
+            title = fit(f"{ch_up} СМОТРИТ: {subject}")
+        else:
+            title = fit(f"{ch_up} РЕАГИРУЕТ: реакция на видео")
+        add_variant(variants, title)
+        if topic and topic.casefold() != (subject or "").casefold():
+            add_variant(variants, f"{ch_up} СМОТРИТ: {topic}")
+        for alt in top_headlines[1:]:
+            if len(variants) >= 3:
+                break
+            if not _GENERIC_TOPIC_RE.search(alt):
+                add_variant(variants, f"{ch_up} СМОТРИТ: {alt}")
+        if len(variants) < 3 and phrase:
+            add_variant(variants, f"{ch_up} СМОТРИТ: {phrase}")
+        if len(variants) < 3 and subject:
+            add_variant(variants, f"«{subject[:52]}» — реакция {channel}")
+    else:
+        subject = topic or phrase
+        verb = "РАССКАЗАЛ" if kind == "story" else "ОБСУЖДАЕТ"
+        if subject and _looks_like_quote(subject):
+            title = fit(f"«{subject}» — {channel}")
+        elif subject:
+            title = fit(f"{ch_up} {verb}: {subject}")
+        else:
+            title = fit(f"{ch_up}: нарезка со стрима")
+        add_variant(variants, title)
+        for alt in top_headlines[1:]:
+            if len(variants) >= 3:
+                break
+            if _looks_like_quote(alt):
+                add_variant(variants, f"«{alt}» — {channel}")
+            else:
+                add_variant(variants, f"{ch_up} {verb}: {alt}")
+        if len(variants) < 3 and phrase:
+            add_variant(variants, f"{ch_up}: {phrase}")
+        if len(variants) < 3 and subject:
+            add_variant(variants, f"«{subject[:52]}» — {channel}")
+    if not title:
+        title = fit(f"{ch_up}: нарезка со стрима")
+    if not variants:
+        variants = [title]
 
     kind_ru = {"story": "История", "reaction": "Реакция на видео", "topic": "Обсуждение"}[kind]
     base = f"{kind_ru} со стрима {channel}".strip()
@@ -790,13 +836,14 @@ def fallback_long_bundle(context: dict, pf: ProfanityFilter) -> dict:
     extra = {"story": "#истории", "reaction": "#реакция", "topic": "#обсуждение"}[kind]
     if extra not in hashtags:
         hashtags = (hashtags[:4] + [extra])
-    cover_title = make_cover_title(topic or phrase or title, pf, max_chars=30) or make_cover_title(title, pf, max_chars=30)
+    cover_src = source_title or phrase or topic or title
+    cover_title = make_cover_title(cover_src, pf, max_chars=30) or make_cover_title(title, pf, max_chars=30)
     return {
         "title": title, "title_variants": variants[:3],
         "cover_title": cover_title,
         "description": description, "hashtags": hashtags,
         "source": "fallback", "topic": topic, "long_kind": kind,
-        "source_query": "",
+        "source_query": source_title if kind == "reaction" and source_title else "",
     }
 
 
