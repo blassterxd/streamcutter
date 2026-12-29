@@ -678,7 +678,12 @@ def process_media(
                 progress_cb=stt_progress,
                 device=stt_device,
                 log=log,
-                hotwords=str(settings.get("stt_hotwords") or ""),
+                hotwords=stt.build_stt_prompt(
+                    str(settings.get("stt_hotwords") or ""),
+                    str(ctx.get("channel_display") or ctx.get("channel") or ""),
+                    str(ctx.get("game") or ""),
+                    str(ctx.get("source_title") or ""),
+                ),
             )
             words = [
                 w for w in (tr.get("words") or [])
@@ -1984,7 +1989,10 @@ def _run_long_draft(
                 progress_cb=lambda frac, total=0: lvl(0.25 + 0.35 * float(frac), f"Черновик {i + 1}/{n}: распознавание речи"),
                 device=str(settings.get("stt_device") or "auto"),
                 log=log,
-                hotwords=str(settings.get("stt_hotwords") or ""),
+                hotwords=stt.build_stt_prompt(
+                    str(settings.get("stt_hotwords") or ""),
+                    str(creator_name or ""), str(game or ""), str(source_title or ""),
+                ),
             )
             words = [
                 w for w in (tr.get("words") or [])
@@ -2363,7 +2371,11 @@ def render_shorts_for_record(job, settings: dict, record_id: str) -> List[dict]:
         progress_cb=lambda frac, total=0: job.set_progress(5 + 25 * float(frac), "Распознавание речи для Shorts"),
         device=str(settings.get("stt_device") or "auto"),
         log=log,
-        hotwords=str(settings.get("stt_hotwords") or ""),
+        hotwords=stt.build_stt_prompt(
+            str(settings.get("stt_hotwords") or ""),
+            str(rec.get("channel_display") or rec.get("channel") or ""),
+            str(rec.get("game") or ""), str(rec.get("title") or ""),
+        ),
     )
     words = [w for w in (tr.get("words") or []) if not is_noise_word(str(w.get("word", "")))]
     info = editor.probe_media(video)
@@ -2669,7 +2681,9 @@ def _run_local_vod(job, settings: dict, params: dict) -> List[dict]:
             progress_cb=lambda frac, total=0: job.set_progress(3 + 24 * float(frac), "Распознавание речи локального файла"),
             device=str(settings.get("stt_device") or "auto"),
             log=log,
-            hotwords=str(settings.get("stt_hotwords") or ""),
+            hotwords=stt.build_stt_prompt(
+                str(settings.get("stt_hotwords") or ""), str(display_name or ""),
+            ),
         )
         words = [w for w in (tr.get("words") or []) if not is_noise_word(str(w.get("word", "")))]
         transcript = strip_whisper_noise(tr.get("text") or "")

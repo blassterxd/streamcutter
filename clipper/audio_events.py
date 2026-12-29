@@ -36,44 +36,88 @@ def _rms_scores(chunks: Sequence[bytes], sample_rate: int, frame_sec: float) -> 
     return out
 
 
+def _rms_chunk(raw: bytes) -> float:
+    if not raw:
+        return 0.0
+    try:
+        import numpy as np  # type: ignore
+        arr = np.frombuffer(raw, dtype=np.int16).astype("float32")
+        return float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
+    except Exception:  # noqa: BLE001
+        samples = array("h")
+        samples.frombytes(raw)
+        if not samples:
+            return 0.0
+        return math.sqrt(sum(float(v) * float(v) for v in samples) / len(samples))
+
+
 def detect_peaks_from_rms(rms_values: Sequence[Tuple[float, float]], threshold_factor: float = 1.45) -> List[dict]:
-    """Выделяет громкие участки относительно медианного уровня."""
+    """Выделяет громкие участки относительно глобального и локального уровня.
+
+    Глобальный порог ловит обычные реакции. Локальный (скользящая медиана ±15 с)
+    помогает заметить крик/смех даже на фоне громкой игры или музыки.
+    """
     if not rms_values:
         return []
     vals = sorted(v for _, v in rms_values)
     median = vals[len(vals) // 2]
     mean = sum(vals) / float(len(vals))
-    # Тихий фон: порог чуть выше медианы и среднего.
     baseline = max(60.0, median, mean * 0.75)
-    dyn = sorted(v for _, v in rms_values)
-    p90 = dyn[int(len(dyn) * 0.9)] if dyn else baseline
+    p90 = vals[min(len(vals) - 1, int(len(vals) * 0.9))]
     threshold = max(baseline * float(threshold_factor), p90 * 0.9)
     if threshold <= 1.0:
         return []
-    peaks: List[dict] = []
+    n = len(rms_values)
+    local_half = 15
+    local_medians: List[float] = []
+    if n >= 30:
+        seq = [float(v) for _, v in rms_values]
+        for i in range(n):
+            lo = max(0, i - local_half)
+            hi = min(n, i + local_half + 1)
+            chunk = sorted(seq[lo:hi])
+            local_medians.append(chunk[len(chunk) // 2])
+    qualified: List[bool] = []
+    for i, (_, val) in enumerate(rms_values):
+        ok = val >= threshold
+        if not ok and local_medians:
+            local_med = max(60.0, local_medians[i])
+            # Небольшой локальный всплеск тоже важен, если он выше фона.
+            ok = val >= max(baseline * 1.12, local_med * 1.55)
+        qualified.append(ok)
+    peaks_raw: List[Tuple[float, float, float]] = []
     cur_s = None
     cur_e = None
     cur_max = 0.0
-    for t, val in rms_values:
-        if val >= threshold:
+    for (t, val), ok in zip(rms_values, qualified):
+        if ok:
             if cur_s is None:
                 cur_s = t
             cur_e = t
             cur_max = max(cur_max, val)
         elif cur_s is not None:
-            peaks.append((cur_s, cur_e, cur_max))
+            peaks_raw.append((cur_s, cur_e, cur_max))
             cur_s = None
             cur_max = 0.0
     if cur_s is not None:
-        peaks.append((cur_s, cur_e, cur_max))
+        peaks_raw.append((cur_s, cur_e, cur_max))
+    # Склеиваем короткие провалы между соседними кадрами (джиттер RMS).
+    merged: List[Tuple[float, float, float]] = []
+    for s, e, mx in peaks_raw:
+        if merged and s - merged[-1][1] <= 0.8:
+            ps, pe, pm = merged[-1]
+            merged[-1] = (ps, max(pe, e), max(pm, mx))
+        else:
+            merged.append((s, e, mx))
     top = max((v for _, v in rms_values), default=1.0) or 1.0
     out: List[dict] = []
-    for s, e, mx in peaks:
+    for s, e, mx in merged:
+        score = max(0.05, min(1.0, (mx - baseline) / max(1.0, top - baseline)))
         out.append({
             "start": round(max(0.0, s), 2),
             "end": round(max(s, e), 2),
             "time": round((s + e) / 2.0, 2),
-            "score": round(max(0.05, min(1.0, (mx - baseline) / max(1.0, top - baseline))), 3),
+            "score": round(score, 3),
         })
     return out
 
@@ -106,7 +150,8 @@ def analyze_audio_energy(
             except Exception:
                 pass
         return []
-    chunks: List[bytes] = []
+    rms_values: List[Tuple[float, float]] = []
+    total_samples = 0
     try:
         while True:
             buf = proc.stdout.read(frame_bytes)
@@ -114,7 +159,11 @@ def analyze_audio_energy(
                 break
             if len(buf) % 2:
                 buf += b"\x00"
-            chunks.append(buf)
+            n = len(buf) // 2
+            if n <= 0:
+                continue
+            rms_values.append(((total_samples + n / 2.0) / float(sample_rate), _rms_chunk(buf)))
+            total_samples += n
     finally:
         try:
             proc.stdout.close()
@@ -129,7 +178,7 @@ def analyze_audio_energy(
                 pass
     if proc.returncode not in (0, None):
         return []
-    peaks = detect_peaks_from_rms(_rms_scores(chunks, sample_rate, frame_sec))
+    peaks = detect_peaks_from_rms(rms_values)
     if not keep:
         return peaks
     # Пересчёт исходных пиков в финальный таймлайн склейки.

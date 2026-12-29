@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Dict, Iterable, List, Sequence, Tuple
 
 from .config import DATA_DIR
@@ -109,39 +110,61 @@ _HOMOGLYPHS = str.maketrans({
     "o": "о", "p": "р", "t": "т", "x": "х", "y": "у", "u": "и",
     "@": "а", "0": "о", "3": "з", "4": "ч", "6": "б", "$": "с",
 })
-_INWORD_SEP_RE = re.compile(r"[\s_\-.'`|]+")
-_STAR_LETTERS = "аеиоуяёьыaeiou"
+_INWORD_SEP_RE = re.compile(r"[\s_\-.,;:'`|/\\:+!?=()\[\]{}<>«»\"”]+")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
+# Алфавит для восстановления звездочек: частые русские буквы первыми, чтобы
+# типичные «бл*ть», «бл**ть», «п*здец», «с*ка» находились без перебора всего алфавита.
+_STAR_ALPHABET = "аеиоуяёьыбвгджзйклмнпрстфхцчшщъэюabcdefghijklmnopqrstuvwxyz"
+_STAR_VARIANTS_HARD_LIMIT = 6000
 
 
-def _star_variants(text: str, max_variants: int = 32) -> List[str]:
-    """Варианты слова, где «*» заменена на букву (бл*ть → блять, f*cking → fucking)."""
+def _star_variants(text: str, max_variants: int = _STAR_VARIANTS_HARD_LIMIT) -> List[str]:
+    """Варианты слова, где серия «*» заменена 1–2 буквами.
+
+    Примеры: «бл*ть» → «блять», «бл**ть» → «блять», «п**здец» → «пиздец»,
+    «f*cking» → «fucking». Серия звёзд трактуется как пропуск, который может
+    скрывать одну букву или две (реальная обфускация в чате и речи).
+    """
     if "*" not in text:
         return [text]
-    variants = [text]
-    for _ in range(text.count("*")):
-        next_variants: List[str] = []
-        for v in variants:
-            pos = v.find("*")
-            if pos < 0:
-                next_variants.append(v)
-                continue
-            for ch in _STAR_LETTERS:
-                next_variants.append(v[:pos] + ch + v[pos + 1:])
+    parts = re.split(r"(\*+)", text)
+    variants = [""]
+    for part in parts:
+        if not part:
+            continue
+        if set(part) == {"*"}:
+            max_len = min(2, len(part))
+            replacements: List[str] = []
+            for length in range(1, max_len + 1):
+                if length == 1:
+                    replacements.extend(_STAR_ALPHABET)
+                else:
+                    replacements.extend(a + b for a in _STAR_ALPHABET for b in _STAR_ALPHABET)
+            next_variants: List[str] = []
+            for v in variants:
+                for repl in replacements:
+                    next_variants.append(v + repl)
+                    if len(next_variants) >= max_variants:
+                        break
                 if len(next_variants) >= max_variants:
                     break
-            if len(next_variants) >= max_variants:
-                break
-        variants = next_variants[:max_variants]
+            variants = next_variants
+        else:
+            variants = [v + part for v in variants]
+        if not variants:
+            break
     return [v for v in variants if "*" not in v]
 
 
 def normalize(text: str) -> str:
-    """Нижний регистр, ё → е."""
-    return (text or "").lower().replace("ё", "е")
+    """Нижний регистр, NFKC, ё → е и удаление невидимых символов."""
+    t = unicodedata.normalize("NFKC", str(text or ""))
+    t = _ZERO_WIDTH_RE.sub("", t).lower().replace("ё", "е")
+    return t
 
 
 def normalize_obfuscated(text: str) -> str:
-    """Нормализует обфускацию: латинские двойники, звёздочки, дефисы, повторы."""
+    """Нормализует обфускацию: латинские двойники, звёздочки, разделители, повторы."""
     t = normalize(text).translate(_HOMOGLYPHS)
     t = _INWORD_SEP_RE.sub("", t)
     t = re.sub(r"(.)\1{2,}", r"\1\1", t)
@@ -198,11 +221,12 @@ class ProfanityFilter:
         compact_en = re.sub(r"[^a-z0-9]+", "", norm)
         clean_obf = normalize_obfuscated(raw)
         if "*" in norm or "*" in clean_obf:
-            variants = tuple(dict.fromkeys(
-                [norm, compact_en, clean_obf]
-                + _star_variants(norm) + _star_variants(clean_obf)
-                + [_star_variants(v)[0] for v in _star_variants(norm)[:1]]
-            ))
+            star_src = list(dict.fromkeys([norm, clean_obf]))
+            variants_list = [norm, compact_en, clean_obf]
+            for src in star_src:
+                if "*" in src:
+                    variants_list.extend(_star_variants(src))
+            variants = tuple(dict.fromkeys(variants_list))
         else:
             variants = (norm, compact_en, clean_obf)
         result = False
@@ -248,9 +272,17 @@ class ProfanityFilter:
                     end += 1
                 spans.append((idx, end))
                 pos = idx + len(root)
-        # Обфусцированные токены: бл*ть, с-у-к-а, хyй, пuздец, f*cking.
-        for tok in re.finditer(r"\S+", text):
+        # Уже замаскированные слова («б****», «д******») не считаем матом повторно:
+        # иначе проверка текста после mask() всегда давала бы ложное срабатывание.
+        masked_token_re = re.compile(
+            r"^[^0-9A-Za-zА-Яа-яЁё]*[0-9A-Za-zА-Яа-яЁё]\*{2,}[^0-9A-Za-zА-Яа-яЁё]*$"
+        )
+        # Обфусцированные токены: бл*ть, бл**ть, с-у-к-а, хyй, пuздец, f*cking.
+        tokens = list(re.finditer(r"\S+", text))
+        for tok in tokens:
             token = tok.group(0)
+            if masked_token_re.match(token):
+                continue
             if any(s <= tok.start() and e >= tok.end() for s, e in spans):
                 continue
             # Если слово в токене уже покрыто частично, не дублируем всё.
@@ -261,6 +293,34 @@ class ProfanityFilter:
                 m = re.search(r"[0-9A-Za-zА-Яа-яЁё@$].*[0-9A-Za-zА-Яа-яЁё@$]|[0-9A-Za-zА-Яа-яЁё@$]", token)
                 if m:
                     spans.append((tok.start() + m.start(), tok.start() + m.end()))
+        # Разнесённые по буквам слова: «б л я т ь», «с у к а», «x y й».
+        run: List[re.Match] = []
+
+        def flush_spaced() -> None:
+            if len(run) >= 3:
+                letters = [
+                    re.sub(r"[^0-9A-Za-zА-Яа-яЁё@$]", "", item.group(0))
+                    for item in run
+                ]
+                # В потоке односимвольных слов бывают предлоги/союзы («и», «а»,
+                # «в»): проверяем все подряд идущие цепочки от 3 букв.
+                for start_i in range(0, len(letters) - 2):
+                    for end_i in range(start_i + 3, len(letters) + 1):
+                        joined = "".join(letters[start_i:end_i])
+                        if joined and self.word_matches(joined):
+                            spans.append((run[start_i].start(), run[end_i - 1].end()))
+            run.clear()
+
+        for tok in tokens:
+            if masked_token_re.match(tok.group(0)):
+                flush_spaced()
+                continue
+            core = re.sub(r"[^0-9A-Za-zА-Яа-яЁё@$]", "", tok.group(0))
+            if len(core) == 1:
+                run.append(tok)
+            else:
+                flush_spaced()
+        flush_spaced()
         return spans
 
     def find_matches(self, text: str) -> List[str]:
@@ -295,8 +355,8 @@ class ProfanityFilter:
 def profane_intervals(
     words: Sequence[dict],
     pf: ProfanityFilter,
-    pad_before: float = 0.06,
-    pad_after: float = 0.10,
+    pad_before: float = 0.08,
+    pad_after: float = 0.12,
 ) -> List[Tuple[float, float]]:
     """Интервалы (сек) в транскрипте, где звучит мат. Границы слегка расширены."""
     spans: List[Tuple[float, float]] = []

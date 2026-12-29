@@ -58,7 +58,38 @@ GGML_SIZE_HINTS = {
 }
 # Эта обработка применяется ТОЛЬКО к временной дорожке для распознавания речи.
 # Исходное аудио и итоговый ролик не изменяются.
-STT_AUDIO_FILTER = "highpass=f=80,dynaudnorm=f=250:g=15"
+STT_AUDIO_FILTER = (
+    "highpass=f=70,lowpass=f=7800,"
+    "acompressor=threshold=-20dB:ratio=2.5:attack=10:release=220,"
+    "dynaudnorm=f=250:g=12:p=0.9,alimiter=limit=0.95"
+)
+
+
+def build_stt_prompt(hotwords: str = "", *contexts: str) -> str:
+    """Собирает подсказку распознавания: ручные слова + канал, игра, название."""
+    items: List[str] = []
+
+    def add_chunk(chunk: str) -> None:
+        text = re.sub(r"\s+", " ", str(chunk or "")).strip(" ,;.\t")
+        if not text or len(text) < 2:
+            return
+        if text.lower() not in {x.lower() for x in items}:
+            items.append(text[:80])
+
+    for chunk in re.split(r"[,;\n]+", str(hotwords or "")):
+        add_chunk(chunk)
+    for raw in contexts:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        add_chunk(text)
+        # Из длинного названия берём и отдельные значимые слова, но без служебных.
+        if len(text) > 32 or " " in text:
+            for token in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]{3,}", text):
+                add_chunk(token)
+        if len(items) >= 24:
+            break
+    return ", ".join(items)[:700]
 
 
 def _log_call(log: LogFn, message: str, level: str = "info") -> None:
@@ -289,6 +320,86 @@ def _decode_audio_16k(media_path) -> "object":
     return np.ascontiguousarray(audio, dtype=np.float32)
 
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
+_SENTENCE_HALLUCINATION_RE = re.compile(
+    r"(?i)(продолжение\s+следует|спасибо\s+за\s+просмотр|подписывайтесь\s+на\s+канал|"
+    r"ставьте\s+лайк|субтитры\s+(?:сделал|делал)|dimatorzok|редактор\s+субтитров|"
+    r"спасибо\s+за\s+внимание)"
+)
+
+
+def _clean_transcript_text(text: str) -> str:
+    """Чистит пробелы, невидимые символы и явные зацикленные повторы Whisper."""
+    t = _ZERO_WIDTH_RE.sub("", str(text or ""))
+    t = re.sub(r"\s+", " ", t).strip()
+    if not t:
+        return ""
+    # Один и тот же короткий фрагмент 3+ раза подряд — типичный цикл decoding.
+    t = re.sub(r"(?i)(\b[^.!?]{2,35}?)(?:[\s,.;:-]+\1){2,}", r"\1", t)
+    # Точные фразы-галлюцинации, если модель выдала только их (не вырезаем живую речь).
+    if len(t) <= 100 and _SENTENCE_HALLUCINATION_RE.fullmatch(t):
+        return ""
+    return t.strip()
+
+
+def _postprocess_words(words: List[dict], total: float = 0.0) -> List[dict]:
+    """Приводит слова к монотонным таймкодам и убирает пустые/шумовые токены."""
+    out: List[dict] = []
+    for w in sorted(words or [], key=lambda x: float(x.get("start", 0.0) or 0.0)):
+        word = re.sub(r"\s+", " ", str(w.get("word") or "")).strip()
+        word = _ZERO_WIDTH_RE.sub("", word)
+        if not word or not re.search(r"[0-9A-Za-zА-Яа-яЁё]", word):
+            continue
+        try:
+            start = max(0.0, float(w.get("start", 0.0) or 0.0))
+            end = max(start, float(w.get("end", start) or start))
+        except (TypeError, ValueError):
+            continue
+        if total > 0:
+            if start >= total + 2.0:
+                continue
+            start = min(start, total)
+            end = min(total, max(start, end))
+        if end - start > 20.0:
+            # Слишком длинный «токен» — почти наверняка ошибка сегментации.
+            continue
+        end = max(start + 0.03, end)
+        if out and start < out[-1]["start"]:
+            start = out[-1]["start"]
+            end = max(end, start + 0.03)
+        out.append({"start": round(start, 3), "end": round(end, 3), "word": word})
+    # Схлопываем подряд идущие одинаковые токены длинных циклов (5+ -> 2).
+    cleaned: List[dict] = []
+    i = 0
+    while i < len(out):
+        j = i + 1
+        while j < len(out) and out[j]["word"].lower() == out[i]["word"].lower():
+            j += 1
+        run = out[i:j]
+        if len(run) >= 5:
+            run = run[:2]
+        cleaned.extend(run)
+        i = j
+    return cleaned
+
+
+def postprocess_transcript(result: dict) -> dict:
+    """Единая постобработка результата GPU/CPU: текст, слова, таймкоды."""
+    res = dict(result or {})
+    total = 0.0
+    try:
+        total = float(res.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        total = 0.0
+    words = _postprocess_words(list(res.get("words") or []), total=total)
+    text = _clean_transcript_text(res.get("text") or "")
+    if not text and words:
+        text = _clean_transcript_text(" ".join(str(w["word"]) for w in words))
+    res["words"] = words
+    res["text"] = text
+    return res
+
+
 def _transcribe_cpu(
     media_path,
     model_name: str,
@@ -302,17 +413,36 @@ def _transcribe_cpu(
     audio = _decode_audio_16k(media_path)
     total = float(audio.shape[0]) / 16000.0
     prompt = str(hotwords or "").strip()[:800]
+    base_kwargs = dict(
+        language=lang,
+        word_timestamps=True,
+        vad_filter=True,
+        beam_size=5,
+        condition_on_previous_text=False,
+    )
+    enhanced_kwargs = dict(
+        base_kwargs,
+        best_of=5,
+        patience=1.0,
+        repetition_penalty=1.03,
+        no_repeat_ngram_size=0,
+        temperature=[0.0, 0.2, 0.4],
+        compression_ratio_threshold=2.4,
+        log_prob_threshold=-1.0,
+        no_speech_threshold=0.6,
+        vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 200},
+        initial_prompt=(f"Имена, игры и термины: {prompt}" if prompt else None),
+        hotwords=(prompt or None),
+    )
     try:
-        segments, info = model.transcribe(
-            audio,
-            language=lang,
-            word_timestamps=True,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 350},
-            beam_size=5,
-            condition_on_previous_text=False,
-            initial_prompt=(f"Слова и имена: {prompt}" if prompt else None),
-        )
+        try:
+            segments, info = model.transcribe(audio, **enhanced_kwargs)
+        except TypeError:
+            # Совместимость со старыми версиями faster-whisper без hotwords/temperature-list.
+            fallback_kwargs = dict(base_kwargs)
+            fallback_kwargs["vad_parameters"] = {"min_silence_duration_ms": 500, "speech_pad_ms": 200}
+            fallback_kwargs["initial_prompt"] = enhanced_kwargs["initial_prompt"]
+            segments, info = model.transcribe(audio, **fallback_kwargs)
         words: List[dict] = []
         parts: List[str] = []
         for seg in segments:
@@ -331,14 +461,14 @@ def _transcribe_cpu(
                     progress_cb(min(1.0, max(0.0, float(seg.end) / total)), total)
                 except Exception:
                     pass
-        return {
+        return postprocess_transcript({
             "text": " ".join(parts).strip(),
             "words": words,
             "language": getattr(info, "language", lang or ""),
             "duration": round(total, 3),
             "engine": "cpu",
             "elapsed": round(time.time() - t0, 2),
-        }
+        })
     except STTError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -580,14 +710,14 @@ def _transcribe_gpu(
                 progress_cb(1.0, duration)
             except Exception:
                 pass
-        return {
+        return postprocess_transcript({
             "text": text,
             "words": words,
             "language": data.get("language") or language,
             "duration": round(duration, 3),
             "engine": "gpu-vulkan",
             "elapsed": round(time.time() - t0, 2),
-        }
+        })
     finally:
         try:
             wav_path.unlink(missing_ok=True)

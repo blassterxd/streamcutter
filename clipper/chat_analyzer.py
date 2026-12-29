@@ -50,7 +50,14 @@ HYPE_RE = re.compile(
     r"(ахах|хаха|ахха|ору\b|ржу|лол\b|кек\b|жесть|имба|красав|гениальн|шедевр|"
     r"заклипай|клип\b|клипани|hype|хайп|вау\b|офигеть|охуеть|нихуя|ебать|блять|"
     r"пиздец|wtf|omg|браво|аплод|легенд|эпик|шикарн|огонь|жёстк|жестк|кринж|кайф|"
-    r"топ\b|база\b|срочно\b|лучший|пушка|флекс|ор\b|w\b|хд\b|xd\b)",
+    r"топ\b|база\b|срочно\b|лучший|пушка|флекс|ор\b|w\b|хд\b|xd\b|"
+    r"ржач|смешн|угар|в\s+голос|бомба|разрыв|агонь|нереальн|безумн|офиген|"
+    r"реально\s+сделал|что\s+это\s+было|капец|треш\b|трешь\b|жиза|пуля|"
+    r"гg\b|гг\b|gg\b|изи\b|клатч|клатч\b)",
+    re.IGNORECASE,
+)
+LAUGH_RE = re.compile(
+    r"(а?хах|хаха|ахха|хех|кек\b|лол\b|ору\b|ржу|ржач|смешн|угар|хихик|в\s+голос)",
     re.IGNORECASE,
 )
 
@@ -318,6 +325,8 @@ def analyze_chat(
     bins_greet = [0] * nbins
     bins_text = [0] * nbins
     bins_audio = [0.0] * nbins
+    bins_laugh = [0] * nbins
+    bin_text_users: List[Dict[str, set]] = [{} for _ in range(nbins)]
     audio_peaks = list(opts.get("audio_peaks") or [])
     for pk in audio_peaks:
         try:
@@ -352,6 +361,23 @@ def analyze_chat(
             bins_caps[idx] += 1
         if HYPE_RE.search(text):
             bins_hype[idx] += 1
+        if LAUGH_RE.search(text):
+            bins_laugh[idx] += 1
+        # Повторы одинаковых коротких сообщений от разных зрителей — сильный
+        # признак реакции (F, +1, KEKW-волна, копипаста). Спам одного автора не считаем.
+        low_text = re.sub(r"\s+", " ", text.strip().lower())[:60]
+        if 2 <= len(low_text) <= 40 and not low_text.startswith(("!", "/", "http")):
+            users = bin_text_users[idx].setdefault(low_text, set())
+            if m["user"]:
+                users.add(m["user"])
+
+    bin_dup_users = [0] * nbins
+    for i in range(nbins):
+        total = 0
+        for users in bin_text_users[i].values():
+            if len(users) >= 3:
+                total += len(users)
+        bin_dup_users[i] = min(12, total)
 
     bin_score = [0.0] * nbins
     for i in range(nbins):
@@ -363,6 +389,8 @@ def analyze_chat(
             + bins_hype[i] * 0.9
             + bins_caps[i] * 0.8
             + bins_audio[i] * 12.0
+            + bins_laugh[i] * 1.8
+            + bin_dup_users[i] * 1.2
         )
         bin_score[i] = score
 
@@ -405,6 +433,7 @@ def analyze_chat(
 
     def window_stats(start: float, end: float) -> dict:
         stat = {"score": 0.0, "msgs": 0, "unique": set(), "emote_only": 0, "hype": 0, "caps": 0,
+                "laugh": 0, "dup": 0, "burst": 0.0, "peak_bin": 0.0,
                 "audio_hits": 0, "audio_peak": 0.0, "donations": []}
         i0 = max(0, int(start // BIN_SEC))
         i1 = min(nbins - 1, int((end - 1e-6) // BIN_SEC))
@@ -415,9 +444,20 @@ def analyze_chat(
             stat["emote_only"] += bins_emote_only[i]
             stat["hype"] += bins_hype[i]
             stat["caps"] += bins_caps[i]
+            stat["laugh"] += bins_laugh[i]
+            stat["dup"] += bin_dup_users[i]
+            stat["peak_bin"] = max(stat["peak_bin"], bin_score[i])
             if bins_audio[i] > 0.05:
                 stat["audio_hits"] += 1
             stat["audio_peak"] = max(stat["audio_peak"], bins_audio[i])
+        ibins = max(1, i1 - i0 + 1)
+        if ibins > 1 and stat["score"] > 0:
+            avg_bin = stat["score"] / ibins
+            burst = stat["peak_bin"] / max(avg_bin, 0.01)
+            if burst >= 1.8:
+                stat["burst"] = round(burst, 2)
+                # Умеренный бонус за острый пик, а не за ровный шум.
+                stat["score"] *= 1.0 + min(0.20, (burst - 1.5) * 0.06)
         stat["donations"] = [d for d in donations if start - 1.0 <= d["t"] <= end]
         return stat
 
@@ -634,6 +674,12 @@ def analyze_chat(
             if ratio >= 1.2:
                 reasons.append(f"всплеск чата ×{ratio:.1f} к среднему")
             reasons.append(f"{len(wmsgs)} сообщений, {len(stat['unique'])} зрителей")
+        if stat.get("laugh", 0) >= 2:
+            reasons.append(f"смех в чате: {stat['laugh']} сообщ.")
+        if stat.get("dup", 0) >= 4:
+            reasons.append("массовый повтор сообщений (реакция зала)")
+        if float(stat.get("burst") or 0.0) >= 1.9:
+            reasons.append(f"острый пик активности ×{float(stat['burst']):.1f}")
         if stat.get("audio_hits"):
             reasons.append(f"громкие реакции/смех: {stat['audio_hits']} участк.")
         if stat["emote_only"] >= 3 or stat["hype"] >= 5:

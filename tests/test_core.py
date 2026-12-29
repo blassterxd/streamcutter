@@ -3230,5 +3230,57 @@ class NewFeatureTests(unittest.TestCase):
         self.assertEqual(resp.get_json()["candidates"][0]["start"], 1.0)
 
 
+class QualityUpgradeTests(unittest.TestCase):
+    def test_extended_profanity_obfuscation_and_mask_idempotency(self):
+        from clipper.profanity import ProfanityFilter
+
+        pf = ProfanityFilter("")
+        for word in ("бл**ть", "п**здец", "с у к а", "б л я т ь", "х y й", "бл\u200bять", "падла"):
+            self.assertTrue(pf.word_matches(word), word)
+        for word in ("хлеб", "сукно", "учебник", "херувим", "хутор", "похудел", "а б в"):
+            self.assertFalse(pf.word_matches(word), word)
+        masked = pf.mask("ну бл**ть и с у к а тут")
+        self.assertNotIn("бл**ть", masked)
+        self.assertNotIn("с у к а", masked)
+        self.assertFalse(pf.contains(masked), masked)
+
+    def test_stt_prompt_merge_and_postprocess(self):
+        from clipper import stt
+
+        prompt = stt.build_stt_prompt("Stintik, имба", "Dota 2", "Разбор матча Dota 2")
+        self.assertIn("Stintik", prompt)
+        self.assertIn("Dota 2", prompt)
+        res = stt.postprocess_transcript({
+            "text": "да да да да да да",
+            "words": [{"start": 1.0, "end": 0.0, "word": "да"}] * 6 + [{"start": 2.0, "end": 2.0, "word": "привет"}],
+            "duration": 5.0,
+        })
+        self.assertEqual(res["text"], "да")
+        self.assertLessEqual(len([w for w in res["words"] if w["word"] == "да"]), 2)
+        self.assertTrue(all(w["end"] > w["start"] for w in res["words"]))
+        self.assertLessEqual(res["words"][-1]["end"], 5.0)
+
+    def test_selection_adds_laugh_duplicate_and_burst_reasons(self):
+        res = analyze_chat(
+            AnalyzerTests.make_messages(), 600.0,
+            {"clip_count": 1, "clip_min_sec": 25, "clip_max_sec": 40, "donation_mode": "cut"},
+        )
+        self.assertTrue(res["moments"])
+        reasons = " ".join(res["moments"][0]["reasons"])
+        self.assertIn("смех в чате", reasons)
+        self.assertIn("массовый повтор", reasons)
+
+    def test_audio_local_peak_above_adaptive_background(self):
+        from clipper import audio_events
+
+        rms = [(i * 0.5 + 0.25, 100.0) for i in range(60)]
+        rms[20] = (rms[20][0], 200.0)
+        for i in range(40, 46):
+            rms[i] = (rms[i][0], 500.0)
+        peaks = audio_events.detect_peaks_from_rms(rms)
+        self.assertTrue(peaks)
+        self.assertTrue(any(pk["start"] <= rms[20][0] <= pk["end"] for pk in peaks), peaks)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
