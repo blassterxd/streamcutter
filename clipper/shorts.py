@@ -333,13 +333,8 @@ def generate_shorts(
                 crop_keyframes=crop_keyframes, zoom_times=short_zoom_times,
                 zoom_vertical=True,
             )
-            thumb = short_path.with_suffix(".jpg")
-            try:
-                editor.make_thumbnail(short_path, thumb, at_sec=min(0.8, max(0.1, (e - s) / 3.0)))
-            except Exception:
-                pass
+            # К Shorts обложки/превью никогда не создаются — только сам вертикальный ролик.
             rel_file = short_path.relative_to(OUTPUT_DIR).as_posix() if short_path.is_relative_to(OUTPUT_DIR) else str(short_path)
-            rel_thumb = thumb.relative_to(OUTPUT_DIR).as_posix() if thumb.is_file() and thumb.is_relative_to(OUTPUT_DIR) else ""
             title_text = (str(base_title or "Shorts").strip()[:56] + " #shorts").strip()
             hook_words = []
             for w in mapped_words or []:
@@ -357,7 +352,7 @@ def generate_shorts(
             shorts.append({
                 "title": title_text,
                 "file": rel_file,
-                "preview": rel_thumb,
+                "preview": "",
                 "duration": round(float(e) - float(s), 2),
                 "start": round(float(s), 2),
                 "end": round(float(e), 2),

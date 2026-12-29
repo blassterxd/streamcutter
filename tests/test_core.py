@@ -2824,6 +2824,48 @@ class CoverCompositionV2Tests(unittest.TestCase):
         self.assertNotIn("История со стрима", story["title"])
 
 
+class ShortsNoCoverTests(unittest.TestCase):
+    def test_shorts_never_create_cover_images(self):
+        from clipper import shorts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            video = root / "video.mp4"
+            video.write_bytes(b"mp4")
+            out_dir = root / "out"
+            out_dir.mkdir()
+
+            class Job:
+                cancelled = False
+                def set_progress(self, *args, **kwargs):
+                    pass
+                def log(self, *args, **kwargs):
+                    pass
+
+            settings = {
+                "shorts_subtitles_style": "pop", "subtitles_enabled": False,
+                "shorts_auto_crop": False, "encoder": "cpu", "make_shorts": True,
+            }
+            words = [{"start": 0.0, "end": 30.0, "word": "Привет"}]
+            with mock.patch.object(shorts, "OUTPUT_DIR", root), \
+                    mock.patch.object(shorts.editor, "probe_media", return_value={"duration": 30.0, "width": 1080, "height": 1920}), \
+                    mock.patch.object(shorts.audio_events, "analyze_audio_energy", return_value=[]), \
+                    mock.patch.object(shorts, "pick_short_windows", return_value=[(0.0, 30.0)]), \
+                    mock.patch.object(shorts.editor, "render_keep_ranges") as render, \
+                    mock.patch.object(shorts.editor, "make_thumbnail") as make_thumb:
+                items = shorts.generate_shorts(
+                    Job(), settings, video, out_dir, "Тест",
+                    words, mock.Mock(), total_duration=30.0, count=1,
+                    subtitles_enabled=False, log=lambda *a, **k: None,
+                )
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].get("preview"), "")
+            self.assertTrue(render.called)
+            make_thumb.assert_not_called()
+            jpgs = list((out_dir / "shorts").glob("*.jpg")) if (out_dir / "shorts").is_dir() else []
+            self.assertEqual(jpgs, [])
+
+
 class LongSubtitlesUiTests(unittest.TestCase):
     def test_long_mode_disables_auto_subtitles_by_default(self):
         root = Path(__file__).resolve().parents[1]
