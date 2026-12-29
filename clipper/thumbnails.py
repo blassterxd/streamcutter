@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import subprocess
 import threading
 from pathlib import Path
@@ -136,6 +137,115 @@ def _cover_headline(title: str, channel: str = "", max_chars: int = 62) -> str:
     return (cut[:pos].rstrip(" ,;:—-") if pos > 10 else cut) or "Название"
 
 
+_COVER_STOPWORDS = {
+    "и", "а", "но", "в", "во", "на", "с", "со", "к", "по", "у", "о", "об", "от", "до",
+    "за", "из", "что", "как", "это", "так", "вот", "ну", "же", "ли", "бы", "то", "я",
+    "ты", "он", "она", "мы", "вы", "они", "мне", "меня", "тебя", "его", "ее", "им", "их",
+    "уже", "еще", "ещё", "просто", "даже", "там", "тут", "когда", "если", "чтобы",
+    "потому", "который", "которая", "которые", "был", "была", "были", "было", "будет",
+    "быть", "есть", "нет", "да", "не", "ни", "при", "для", "под", "над", "без", "через",
+    "после", "перед", "между", "очень", "самый", "самая", "самое", "такой", "такая",
+    "такое", "такие", "этот", "эта", "эти", "того", "этом", "этим", "свой", "своя",
+    "все", "всё", "вдруг", "опять", "снова", "только", "можно", "нужно", "надо", "будем",
+    "буду", "вообще", "короче", "слушай", "слушайте", "значит", "типа", "таки", "ведь",
+}
+_COVER_STRONG_RE = re.compile(
+    r"(деньг|миллион|тысяч|руб|доллар|студи|квартир|дом|семь|семь[яи]|жен[аы]|муж|"
+    r"убийц|смерт|шок|секрет|правд|обман|провал|побед|рекорд|суд|тюрьм|арми|войн|"
+    r"политик|президент|войн|срочно|впервые|никогда|навсегда|невозможно|жесть)",
+    re.IGNORECASE,
+)
+
+
+def _short_cover_title(title: str, channel: str = "", max_words: int = 4, max_chars: int = 30) -> str:
+    """Короткий заголовок обложки: 2–4 значимых слова, не целое предложение."""
+    text = _cover_headline(title, channel, max_chars=90)
+    # Убираем вводные конструкции, которые только съедают место на обложке.
+    text = re.sub(
+        r"^(?:вот|ну|так|слушай(?:те)?|короче|значит|и\s+вот|а\s+вот|просто|реально)\s+",
+        "", text.strip(), flags=re.IGNORECASE,
+    )
+    clauses = [c.strip(" .,;:—-") for c in re.split(r"[.!?…]+|[,;]\s+|\s[—–]\s+", text) if c.strip(" .,;:—-")]
+    if not clauses:
+        clauses = [text]
+    best = None
+    for idx, clause in enumerate(clauses):
+        words = clause.split()
+        if len(words) < 1:
+            continue
+        score = 0.0
+        low = clause.lower()
+        if re.search(r"\d", low):
+            score += 4.0
+        if re.search(r"(миллион|тысяч|руб|доллар|деньг|студи|квартир|убийц|секрет|шок|правд|впервые)", low):
+            score += 2.2
+        if 2 <= len(words) <= 5:
+            score += 2.0
+        elif len(words) > 6:
+            score -= 1.5
+        if len(clause) <= max_chars:
+            score += 1.2
+        if len(clause) > max_chars * 2:
+            score -= 2.5
+        if re.match(r"^(?:и|а|но|вот|ну|так|это)\b", low):
+            score -= 1.0
+        if idx == 0:
+            score += 0.25
+        if best is None or score > best[0]:
+            best = (score, clause)
+    source = best[1] if best else text
+    words = [re.sub(r"^[^\wА-Яа-яЁё0-9]+|[^\wА-Яа-яЁё0-9]+$", "", w) for w in source.split()]
+    words = [w for w in words if w]
+    if not words:
+        return "Название"
+    if len(words) <= max_words and len(" ".join(words)) <= max_chars:
+        result = " ".join(words)
+    else:
+        # Выбираем непрерывное окно из 2–4 слов с максимумом смысловых слов.
+        weights = []
+        for w in words:
+            lw = w.lower()
+            if lw in _COVER_STOPWORDS:
+                weights.append(0.0)
+            elif re.search(r"\d", lw) or _COVER_STRONG_RE.search(lw):
+                weights.append(2.0)
+            elif len(w) >= 4:
+                weights.append(1.0)
+            else:
+                weights.append(0.2)
+        win = min(max_words, len(words))
+        best_win = None
+        for start in range(0, max(1, len(words) - win + 1)):
+            chunk = words[start:start + win]
+            chunk_len = len(" ".join(chunk))
+            if chunk_len > max_chars:
+                # пробуем окно поменьше
+                for wlen in range(win - 1, 1, -1):
+                    sub = words[start:start + wlen]
+                    if len(" ".join(sub)) <= max_chars:
+                        chunk = sub
+                        break
+            if len(" ".join(chunk)) > max_chars and win > 2:
+                continue
+            weight = sum(weights[start:start + len(chunk)])
+            # слегка предпочитаем окна с цифрой/сильным словом и без служебных на краях.
+            if chunk and chunk[0].lower() in _COVER_STOPWORDS:
+                weight -= 0.6
+            if chunk and chunk[-1].lower() in _COVER_STOPWORDS:
+                weight -= 0.6
+            if best_win is None or weight > best_win[0]:
+                best_win = (weight, chunk)
+        if best_win:
+            result = " ".join(best_win[1])
+        else:
+            result = " ".join(words[:max_words])
+        # Обрезаем по словам до max_chars.
+        while len(result) > max_chars and " " in result:
+            result = result.rsplit(" ", 1)[0]
+    result = result.strip(" .,;:—-")
+    return result or "Название"
+
+
 def _is_plain_frame(img) -> bool:
     """Почти пустой однотонный фон (тёмный браузер/рабочий стол) — нужен дизайн-фон."""
     try:
@@ -201,15 +311,18 @@ def _fit_title(
     font_path: str,
     max_width: float,
     max_height: float,
+    max_lines: int = 3,
+    max_size: int = 200,
 ):
-    """Подбирает максимальный кегль, чтобы заголовок занял 1–3 строки."""
+    """Подбирает максимальный кегль, чтобы заголовок занял не больше max_lines строк."""
     from PIL import ImageFont
 
+    max_lines = max(1, int(max_lines))
     best = None
-    for size in range(200, 62, -4):
+    for size in range(int(max_size), 46, -4):
         font = ImageFont.truetype(font_path, size)
         lines = _wrap_text(draw, title, font, max_width)
-        if len(lines) > 3:
+        if len(lines) > max_lines:
             continue
         line_step = int(round(size * 1.04))
         if line_step * len(lines) > max_height:
@@ -221,14 +334,14 @@ def _fit_title(
     if best is not None:
         return best
 
-    font = ImageFont.truetype(font_path, 64)
-    lines = _wrap_text(draw, title, font, max_width)[:3]
-    if len(lines) == 3:
+    font = ImageFont.truetype(font_path, 56)
+    lines = _wrap_text(draw, title, font, max_width)[:max_lines]
+    if len(lines) == max_lines:
         last = lines[-1]
         while draw.textlength(last + "…", font=font) > max_width and len(last) > 1:
             last = last[:-1]
         lines[-1] = last.rstrip(" .,;:—-") + "…"
-    return font, lines, 68, 64
+    return font, lines, 60, 56
 
 
 def _extract_frame(video_path, out_frame: Path, at_sec: float) -> bool:
@@ -395,6 +508,65 @@ def _interest_score(img) -> float:
     elif mean_l > 238:
         score *= 0.65
     return score
+
+
+def _expression_score(img) -> dict:
+    """Бонус за крупное лицо и открытый рот/эмоцию (эвристика без новых зависимостей)."""
+    out = {"score": 0.0, "face_area": 0.0, "mouth": 0.0, "faces": 0}
+    cascade = _get_face_cascade()
+    if cascade is None:
+        return out
+    try:
+        import cv2
+        import numpy as np
+
+        arr = np.asarray(img.convert("RGB"))[:, :, ::-1]
+        gray = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+        faces = cascade.detectMultiScale(
+            gray, scaleFactor=1.1, minNeighbors=4,
+            minSize=(36, 36), maxSize=(440, 440),
+        )
+        if faces is None or len(faces) == 0:
+            return out
+        x, y, w, h = max((list(f) for f in faces), key=lambda f: f[2] * f[3])
+        out["faces"] = int(len(faces))
+        face_area = float(w * h) / float(max(1, W * H))
+        out["face_area"] = round(face_area, 4)
+        mouth = gray[int(y + h * 0.62):int(y + h * 0.96), int(x + w * 0.22):int(x + w * 0.78)]
+        face = gray[int(y):int(y + h), int(x):int(x + w)]
+        mouth_score = 0.0
+        if mouth.size and face.size:
+            med = float(np.median(face))
+            std = max(1.0, float(np.std(face)))
+            dark_ratio = float(np.mean(mouth < (med - 0.55 * std)))
+            mouth_std = float(np.std(mouth))
+            mouth_score = max(0.0, min(1.0, dark_ratio * 2.4 + (mouth_std / std) * 0.25))
+        out["mouth"] = round(mouth_score, 3)
+        out["score"] = round(
+            min(1.0, min(1.0, face_area * 5.0) * 0.45 + mouth_score * 0.55),
+            3,
+        )
+    except Exception:
+        return out
+    return out
+
+
+def _chrome_penalty(img) -> float:
+    """Мягкий штраф, если вверху кадра похоже на панель браузера/окно."""
+    try:
+        from PIL import ImageFilter, ImageStat
+
+        gray = img.convert("L")
+        top = gray.crop((0, 0, W, max(8, int(H * 0.10))))
+        edge_mean = float(ImageStat.Stat(top.filter(ImageFilter.FIND_EDGES)).mean[0])
+        hist = top.histogram()
+        total = sum(hist) or 1
+        bright = sum(hist[175:]) / float(total)
+        if edge_mean > 8.0 and bright > 0.05:
+            return 0.66
+    except Exception:
+        pass
+    return 1.0
 
 
 _CASCADE = None
@@ -654,10 +826,11 @@ def _extract_streamer_cutout(img, log: LogFn = None):
     if session is None:
         return None
     x, y, w, h = face
-    x0 = max(0, int(x - w * 1.55))
-    x1 = min(W, int(x + w + w * 2.05))
-    y0 = max(0, int(y - h * 1.15))
-    y1 = min(H, int(y + h + h * 2.45))
+    # Голова + плечи/верх груди: меньше шансов захватить стол, руки и микрофон.
+    x0 = max(0, int(x - w * 1.05))
+    x1 = min(W, int(x + w + w * 1.35))
+    y0 = max(0, int(y - h * 1.0))
+    y1 = min(H, int(y + h + h * 1.8))
     crop = img.convert("RGB").crop((x0, y0, x1, y1))
     crop, dx0, dy0, dx1, dy1 = _trim_alert_banners(crop)
     x0 += dx0
@@ -690,10 +863,12 @@ def _extract_streamer_cutout(img, log: LogFn = None):
                 areas = stats[1:, cv2.CC_STAT_AREA]
                 main = 1 + int(np.argmax(areas))
             keep = labels == main
-            rgba[:, :, 3] = np.where(keep, alpha, 0).astype(np.uint8)
+            cleaned_alpha = np.where(keep, alpha, 0).astype(np.uint8)
+            cleaned_alpha[cleaned_alpha < 18] = 0
+            rgba[:, :, 3] = cleaned_alpha
             cut = Image.fromarray(rgba, "RGBA")
             from PIL import ImageFilter
-            sm = cut.getchannel("A").filter(ImageFilter.GaussianBlur(1.15))
+            sm = cut.getchannel("A").filter(ImageFilter.GaussianBlur(0.85))
             cut.putalpha(sm)
     except Exception:
         pass
@@ -703,33 +878,65 @@ def _extract_streamer_cutout(img, log: LogFn = None):
     cut = cut.crop(bbox)
     if cut.width < 24 or cut.height < 24:
         return None
+    # Если маска почти целиком заполняет прямоугольник (фон не удалён),
+    # такой стикер только испортит обложку — лучше оставить кадр без вырезки.
+    try:
+        import numpy as np
+        al = np.asarray(cut.getchannel("A"))
+        if al.size:
+            opaque_ratio = float(np.mean(al > 40))
+            border = np.concatenate([al[0, :], al[-1, :], al[:, 0], al[:, -1]])
+            border_ratio = float(np.mean(border > 40))
+            if opaque_ratio > 0.82 and border_ratio > 0.65:
+                return None
+    except Exception:
+        pass
     return cut, (x0, y0, x1, y1)
 
 
 def _cover_webcam(img, rect):
-    """Прячет исходную веб-камеру: размывает и затемняет весь угол целиком."""
+    """Закрывает исходную веб-камеру аккуратной стильной панелью вместо чёрного пятна."""
     from PIL import Image, ImageDraw, ImageFilter
 
-    x0, y0, x1, y1 = [int(v) for v in rect]
-    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    rx0, ry0, rx1, ry1 = [int(v) for v in rect]
+    cx, cy = (rx0 + rx1) / 2.0, (ry0 + ry1) / 2.0
     if cx < W / 2.0:
-        x0, x1 = 0, min(W, max(x1 + 95, 360))
+        x0, x1 = 0, min(W, min(max(rx1 + 45, 300), 370))
     else:
-        x0, x1 = max(0, min(x0 - 95, W - 360)), W
+        x1 = W
+        x0 = max(0, max(W - min(max((W - rx0) + 45, 300), 370), rx0 - 45))
     if cy < H / 2.0:
-        y0, y1 = 0, min(H, max(y1 + 45, 290))
+        y0, y1 = 0, min(H, min(max(ry1 + 30, 235), 290))
     else:
-        y0, y1 = max(0, min(y0 - 45, H - 290)), H
+        y1 = H
+        y0 = max(0, max(H - min(max((H - ry0) + 30, 235), 290), ry0 - 30))
     w, h = x1 - x0, y1 - y0
     if w < 60 or h < 60:
         return img
-    patch = img.convert("RGBA").filter(ImageFilter.GaussianBlur(34)).crop((x0, y0, x1, y1))
-    dark = Image.new("RGBA", (w, h), (10, 8, 18, 135))
-    patch.alpha_composite(dark)
+
+    grad = Image.new("RGB", (1, h))
+    gd = ImageDraw.Draw(grad)
+    top, bottom = (32, 22, 62), (11, 10, 24)
+    for yy in range(h):
+        t = yy / max(1, h - 1)
+        gd.point((0, yy), fill=tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3)))
+    panel = grad.resize((w, h)).convert("RGBA")
+    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse([int(-w * 0.25), int(-h * 0.25), int(w * 0.78), int(h * 0.68)], fill=_rgba(_PURPLE, 110))
+    gd.ellipse([int(w * 0.45), int(h * 0.35), int(w * 1.2), int(h * 1.05)], fill=_rgba(_MAGENTA, 85))
+    glow = glow.filter(ImageFilter.GaussianBlur(max(24, int(min(w, h) * 0.16))))
+    panel.alpha_composite(glow)
     mask = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=30, fill=255)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=32, fill=255)
+    panel.putalpha(mask)
+
     base = img.convert("RGBA").copy()
-    base.paste(patch, (x0, y0), mask)
+    base.alpha_composite(panel, (x0, y0))
+    border = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(border)
+    bd.rounded_rectangle([1, 1, w - 2, h - 2], radius=32, outline=_rgba(_AMBER, 160), width=3)
+    base.alpha_composite(border, (x0, y0))
     return base.convert("RGB")
 
 
@@ -859,7 +1066,11 @@ def _draw_arrow(img, x0: float, y0: float, x1: float, y1: float, color=_AMBER) -
     _paste_rgba(img, overlay, 0, 0)
 
 
-def _candidate_times(duration_sec: float, at_sec: Optional[float]) -> List[float]:
+def _candidate_times(
+    duration_sec: float,
+    at_sec: Optional[float],
+    reaction_times: Optional[Sequence[float]] = None,
+) -> List[float]:
     if at_sec is not None and float(at_sec) > 0:
         return [float(at_sec)]
     dur = float(duration_sec or 0.0)
@@ -868,12 +1079,24 @@ def _candidate_times(duration_sec: float, at_sec: Optional[float]) -> List[float
     if dur <= 2.5:
         return [max(0.1, dur * 0.5)]
     out: List[float] = []
-    for frac in (0.10, 0.28, 0.46, 0.64, 0.82):
-        t = dur * frac
-        t = max(0.6, min(dur - 0.4, t))
-        if all(abs(t - x) > 1.0 for x in out):
+
+    def add(t: float, gap: float = 0.45) -> None:
+        t = max(0.6, min(dur - 0.4, float(t)))
+        if all(abs(t - x) > gap for x in out):
             out.append(round(t, 2))
-    return out
+
+    # Сначала кадры вокруг реальных реакций (громких пиков/хайлайтов).
+    for rt in list(reaction_times or [])[:5]:
+        try:
+            rtv = float(rt)
+        except (TypeError, ValueError):
+            continue
+        for delta in (-0.45, -0.15, 0.15, 0.45):
+            add(rtv + delta)
+    # Плюс равномерная сетка по ролику, чтобы был запас, если реакции не сработали.
+    for frac in (0.06, 0.17, 0.28, 0.39, 0.50, 0.61, 0.72, 0.83, 0.93):
+        add(dur * frac, gap=0.8)
+    return out[:18] or [round(dur * 0.5, 2)]
 
 
 def _paste_rgba(base, layer, x: int, y: int) -> None:
@@ -991,15 +1214,20 @@ def _draw_text_block(
     max_width: Optional[int] = None,
     center_x: Optional[int] = None,
     max_height: int = 396,
+    max_lines: int = 3,
+    max_size: int = 200,
 ) -> dict:
-    """Огромный заголовок внизу: белые/жёлтые строки с обводкой."""
+    """Крупный заголовок внизу: белые/жёлтые строки с обводкой."""
     from PIL import Image, ImageDraw, ImageFont
 
     draw = ImageDraw.Draw(img)
     upper = title.upper()
     max_width = int(max_width or (W - 110))
     center_x = int(center_x or (W // 2))
-    font, lines, line_step, size = _fit_title(draw, upper, font_path, max_width, max_height)
+    font, lines, line_step, size = _fit_title(
+        draw, upper, font_path, max_width, max_height,
+        max_lines=max_lines, max_size=max_size,
+    )
     stroke = max(6, min(16, int(round(size * 0.08))))
     depth = max(5, min(14, int(round(size * 0.065))))
     angles = (-2.0, 1.6, -1.2)
@@ -1080,8 +1308,10 @@ def make_long_preview(
     at_sec: Optional[float] = None,
     log: LogFn = None,
     avoid_ranges: Optional[Sequence[Tuple[float, float]]] = None,
+    cover_title: Optional[str] = None,
+    reaction_times: Optional[Sequence[float]] = None,
 ) -> bool:
-    """Создаёт яркую YouTube-обложку 1280×720: чистый кадр, стикер стримера, крупный заголовок."""
+    """Создаёт YouTube-обложку 1280×720: короткий заголовок, удачный кадр и стример."""
     try:
         from PIL import Image, ImageDraw
     except Exception as e:  # noqa: BLE001
@@ -1094,8 +1324,13 @@ def make_long_preview(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     temp_files: List[Path] = []
     try:
-        clean_title = _cover_headline(title, channel, 62)
-        times = _candidate_times(duration_sec, at_sec)
+        if cover_title and str(cover_title).strip():
+            clean_title = _cover_headline(str(cover_title), channel, 38)
+            if len(clean_title) > 32 or len(clean_title.split()) > 5:
+                clean_title = _short_cover_title(clean_title, channel, max_words=4, max_chars=30)
+        else:
+            clean_title = _short_cover_title(title, channel, max_words=4, max_chars=30)
+        times = _candidate_times(duration_sec, at_sec, reaction_times=reaction_times)
         candidates: List[dict] = []
         for idx, t in enumerate(times):
             frame_path = out_path.with_name(f"{out_path.stem}_f{idx}.jpg")
@@ -1111,12 +1346,18 @@ def make_long_preview(
             chat_region = _detect_chat_region(raw)
             prepared = _prepare_frame(raw, chat_region)
             score = float(_interest_score(prepared))
+            expression = _expression_score(prepared)
+            score += 55.0 * float(expression.get("score") or 0.0)
+            chrome_factor = _chrome_penalty(prepared)
+            if chrome_factor < 1.0:
+                score *= chrome_factor
+                _log(log, f"Превью: кадр {float(t):.1f} с похож на окно браузера — штраф", "debug")
             if avoid_ranges and any(float(a) - 1.0 <= float(t) <= float(b) + 1.0 for a, b in avoid_ranges if float(b) >= float(a)):
-                score *= 0.12
+                score *= 0.05
                 _log(log, f"Превью: кадр {float(t):.1f} с приходится на донат-алерт — штраф", "debug")
             alert = _detect_alert_overlay(prepared)
             if alert["score"] > 0.15:
-                score *= max(0.22, 1.0 - min(1.0, float(alert["score"])) * 0.8)
+                score *= max(0.05, 1.0 - min(1.0, float(alert["score"])) * 0.92)
                 _log(
                     log,
                     f"Превью: на кадре {float(t):.1f} с найдена яркая плашка (похоже на донат-алерт, "
@@ -1129,6 +1370,7 @@ def make_long_preview(
                 "score": score,
                 "chat": chat_region,
                 "alert": alert,
+                "expression": expression,
             })
         if not candidates:
             _log(log, "Превью: не удалось взять кадр из видео", "warn")
@@ -1141,8 +1383,8 @@ def make_long_preview(
         cutout_img = None
         best_cut_area = 0
         best_webcam_rect = None
-        for cand in candidates[:3]:
-            if float(cand["score"]) < top_score * 0.72:
+        for cand in candidates[:4]:
+            if float(cand["score"]) < top_score * 0.70:
                 continue
             try:
                 res = _extract_streamer_cutout(cand["img"], log=log)
@@ -1161,8 +1403,11 @@ def make_long_preview(
         chat = best.get("chat")
         chat_txt = f", чат срезан: {chat[0]} {chat[1] * 100:.0f}%" if chat else ""
         alert_best = best.get("alert") or {}
+        expr_best = best.get("expression") or {}
         alert_txt = f", алертов на кадре: {len(alert_best.get('boxes') or [])}" if float(alert_best.get("score") or 0) > 0.15 else ""
-        _log(log, f"Превью: выбран кадр на {best['time']:.1f} с (выразительность {best['score']:.1f}{chat_txt}{alert_txt})")
+        expr_txt = f", реакция {float(expr_best.get('score') or 0):.2f}" if float(expr_best.get("score") or 0) > 0 else ""
+        _log(log, f"Превью: выбран кадр на {best['time']:.1f} с (выразительность {best['score']:.1f}{expr_txt}{chat_txt}{alert_txt})")
+        _log(log, f"Превью: заголовок обложки — «{clean_title}»")
 
         base_frame = best["img"]
         if alert_best and alert_best.get("boxes") and float(alert_best.get("score") or 0) > 0.15:
@@ -1175,7 +1420,7 @@ def make_long_preview(
         if cutout_img is not None and _is_plain_frame(base_frame):
             plain_bg = True
             base_frame = _brand_backdrop()
-        elif best_webcam_rect is not None:
+        elif best_webcam_rect is not None and cutout_img is not None:
             try:
                 base_frame = _cover_webcam(base_frame, best_webcam_rect)
             except Exception as e:  # noqa: BLE001
@@ -1186,7 +1431,7 @@ def make_long_preview(
         sticker = None
         if cutout_img is not None:
             try:
-                sticker = _make_streamer_sticker(cutout_img, max_height=262.0, max_width=280.0)
+                sticker = _make_streamer_sticker(cutout_img, max_height=292.0, max_width=292.0)
             except Exception as e:  # noqa: BLE001
                 _log(log, f"Превью: стикер стримера не создан ({e})", "debug")
                 sticker = None
@@ -1196,7 +1441,8 @@ def make_long_preview(
         font_path = _find_font(_TITLE_FONT_FILES)
         layout = _draw_text_block(
             img, clean_title, font_path,
-            max_width=W - 110, center_x=W // 2, max_height=340,
+            max_width=W - 170, center_x=W // 2, max_height=238,
+            max_lines=2, max_size=132,
         )
         if sticker is not None:
             avail = max(150, int(layout["block_top"]) - 100)

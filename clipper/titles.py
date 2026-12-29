@@ -383,12 +383,13 @@ LONG_SYSTEM_PROMPT = """Ты — редактор длинных видео с T
   * story — конкретная завязка или поворот: «История про …», «{СТРИМЕР} рассказал, как …»;
   * topic — суть разговора/события, а не «обсуждение» или «новое со стрима»;
   * хорошие приёмы: цифра/факт, вопрос, цитата в «…», «и вот что произошло»; запрещены пустые штампы вроде «жёсткий момент» и «смотрим видео» без конкретики;
+- cover_title: очень короткий заголовок для обложки — 2–4 слова, до 28 символов, самое цепкое и понятное: цифра, сумма, вопрос или суть истории; без кавычек, эмодзи и мата;
 - description: 1–2 предложения описания;
 - hashtags: 3–5 хештегов;
 - source_query: если стример смотрит видео с YouTube и из стенограммы понятно, какое именно — название этого ролика или короткий поисковый запрос для YouTube (до 100 символов); иначе пустая строка.
 - titles: 2–3 разных варианта заголовка (первый — основной), чтобы можно было выбрать лучший;
 Ответь строго JSON-объектом вида:
-{"kind": "story", "topic": "...", "title": "...", "titles": ["...", "..."], "description": "...", "hashtags": ["#...", "#..."], "source_query": ""}"""
+{"kind": "story", "topic": "...", "title": "...", "titles": ["...", "..."], "cover_title": "...", "description": "...", "hashtags": ["#...", "#..."], "source_query": ""}"""
 
 _REACTION_WORDS = (
     "видео", "ролик", "видос", "смотрим", "смотрите", "смотри", "глянь", "гляньте",
@@ -707,6 +708,23 @@ def _compose_headline_title(headline: str, channel: str, max_len: int = 88) -> s
     return headline
 
 
+def make_cover_title(raw: str, pf: Optional[ProfanityFilter] = None, max_chars: int = 30) -> str:
+    """Короткая фраза для обложки: 2–4 слова, без мата и лишних вводных."""
+    text = _clean(raw or "")
+    if not text:
+        return ""
+    if pf is not None:
+        text = pf.mask(text)
+    try:
+        from . import thumbnails
+        short = thumbnails._short_cover_title(text, "", max_words=4, max_chars=max_chars)
+    except Exception:
+        short = text[:max_chars].strip()
+    if short == "Название" and text.casefold() != "название":
+        return text[:max_chars].strip()
+    return short if short != "Название" else ""
+
+
 def fallback_long_bundle(context: dict, pf: ProfanityFilter) -> dict:
     channel = _clean(context.get("channel_display") or context.get("channel") or "Twitch")
     kind = classify_long_kind(context)
@@ -772,8 +790,10 @@ def fallback_long_bundle(context: dict, pf: ProfanityFilter) -> dict:
     extra = {"story": "#истории", "reaction": "#реакция", "topic": "#обсуждение"}[kind]
     if extra not in hashtags:
         hashtags = (hashtags[:4] + [extra])
+    cover_title = make_cover_title(topic or phrase or title, pf, max_chars=30) or make_cover_title(title, pf, max_chars=30)
     return {
         "title": title, "title_variants": variants[:3],
+        "cover_title": cover_title,
         "description": description, "hashtags": hashtags,
         "source": "fallback", "topic": topic, "long_kind": kind,
         "source_query": "",
@@ -810,11 +830,16 @@ def generate_long_bundle(
                     tags_raw = tags_raw.split()
                 hashtags = normalize_hashtags([str(t) for t in tags_raw], context)
                 source_query = sanitize_description(str(raw.get("source_query") or ""), pf, 120)
+                raw_cover = str(raw.get("cover_title") or "").strip()
+                cover_title = make_cover_title(raw_cover, pf, 30) if raw_cover else ""
+                if not cover_title:
+                    cover_title = fb.get("cover_title") or make_cover_title(topic or title, pf, 30)
                 variants = _variants_from_raw(
                     raw, title, pf, 88, fb.get("title_variants") or [fb.get("title") or ""],
                 )
                 return {
                     "title": title, "title_variants": variants,
+                    "cover_title": cover_title,
                     "description": description, "hashtags": hashtags,
                     "source": "llm", "topic": topic, "long_kind": kind,
                     "source_query": source_query,

@@ -622,6 +622,7 @@ def process_media(
                 progress_cb=stt_progress,
                 device=stt_device,
                 log=log,
+                hotwords=str(settings.get("stt_hotwords") or ""),
             )
             words = [
                 w for w in (tr.get("words") or [])
@@ -695,12 +696,20 @@ def process_media(
                 if e - s > 0.3:
                     remove_ranges.append((s, e))
 
+    silence_ranges = []
+    if cut_pauses and words:
+        try:
+            silence_ranges = audio_events.detect_silences(raw_path, log=log)
+        except Exception as exc:  # noqa: BLE001
+            log(f"Анализ тишины не удался ({exc}) — режу паузы по словам", "debug")
+            silence_ranges = []
     keep = editor.build_keep_ranges(
         duration,
         words if cut_pauses else [],
         cut_pauses=cut_pauses,
         pause_min=float(settings.get("pause_min_sec") or 1.6),
         remove_ranges=remove_ranges,
+        silences=silence_ranges,
     )
     long_trim = None
     draft_keep = ctx.get("draft_keep")
@@ -1019,6 +1028,8 @@ def process_media(
             at_sec=preview_at_val,
             log=log,
             avoid_ranges=avoid_ranges,
+            cover_title=bundle.get("cover_title") or "",
+            reaction_times=[float(h["time"]) for h in highlights if h.get("time") is not None],
         )
         if preview_ok:
             preview_rel = preview_path.relative_to(OUTPUT_DIR).as_posix()
@@ -1772,6 +1783,7 @@ def _run_long_draft(
                 progress_cb=lambda frac, total=0: lvl(0.25 + 0.35 * float(frac), f"Черновик {i + 1}/{n}: распознавание речи"),
                 device=str(settings.get("stt_device") or "auto"),
                 log=log,
+                hotwords=str(settings.get("stt_hotwords") or ""),
             )
             words = [
                 w for w in (tr.get("words") or [])
@@ -1884,6 +1896,7 @@ def _run_long_draft(
                 "raw_file": raw.relative_to(DATA_DIR).as_posix(),
                 "title": title,
                 "title_variants": bundle.get("title_variants") or [title],
+                "cover_title": bundle.get("cover_title") or "",
                 "description": bundle.get("description") or "",
                 "hashtags": bundle.get("hashtags") or [],
                 "topic": bundle.get("topic") or "",
@@ -2148,6 +2161,7 @@ def render_shorts_for_record(job, settings: dict, record_id: str) -> List[dict]:
         progress_cb=lambda frac, total=0: job.set_progress(5 + 25 * float(frac), "Распознавание речи для Shorts"),
         device=str(settings.get("stt_device") or "auto"),
         log=log,
+        hotwords=str(settings.get("stt_hotwords") or ""),
     )
     words = [w for w in (tr.get("words") or []) if not is_noise_word(str(w.get("word", "")))]
     info = editor.probe_media(video)
@@ -2348,6 +2362,7 @@ def _run_local_draft(job, settings: dict, src: Path, display_name: str, duration
                 "raw_file": f"drafts/{draft_id}/{raw_name}",
                 "title": title,
                 "title_variants": bundle.get("title_variants") or [title],
+                "cover_title": bundle.get("cover_title") or "",
                 "description": bundle.get("description") or "",
                 "hashtags": bundle.get("hashtags") or [],
                 "topic": bundle.get("topic") or "",
@@ -2418,6 +2433,7 @@ def _run_local_vod(job, settings: dict, params: dict) -> List[dict]:
             progress_cb=lambda frac, total=0: job.set_progress(3 + 24 * float(frac), "Распознавание речи локального файла"),
             device=str(settings.get("stt_device") or "auto"),
             log=log,
+            hotwords=str(settings.get("stt_hotwords") or ""),
         )
         words = [w for w in (tr.get("words") or []) if not is_noise_word(str(w.get("word", "")))]
         transcript = strip_whisper_noise(tr.get("text") or "")

@@ -37,6 +37,7 @@ DEFAULTS = {
     # Распознавание речи
     "stt_model": "small",         # tiny | base | small | medium | large-v3
     "stt_language": "ru",         # ru | auto | en | uk | ...
+    "stt_hotwords": "",            # ники, сленг, названия игр — подсказка для распознавания
     # Автомонтаж
     "cut_pauses": True,
     "pause_min_sec": 1.6,
@@ -142,6 +143,7 @@ def normalize_settings(raw: dict) -> dict:
     s["stt_model"] = model or "small"
     lang = str(s.get("stt_language") or "ru").strip().lower()[:10]
     s["stt_language"] = lang or "ru"
+    s["stt_hotwords"] = str(s.get("stt_hotwords") or "").strip()[:800]
 
     s["cut_pauses"] = _as_bool(s["cut_pauses"], DEFAULTS["cut_pauses"])
     s["pause_min_sec"] = _as_float(s["pause_min_sec"], DEFAULTS["pause_min_sec"], 0.6, 6.0)

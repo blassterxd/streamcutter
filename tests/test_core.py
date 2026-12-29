@@ -2696,6 +2696,89 @@ class StreamStartFilterTests(unittest.TestCase):
         self.assertIn("GreetingWindowRejected", pipe)
 
 
+class CoverSttAutoEditTests(unittest.TestCase):
+    def test_short_cover_title_and_metadata(self):
+        from clipper import thumbnails, titles
+        from clipper.profanity import ProfanityFilter
+
+        pf = ProfanityFilter("")
+        short = thumbnails._short_cover_title(
+            "У тебя была студия 20 квадратных метров за 20 миллионов — lagoda1337",
+            "lagoda1337",
+        )
+        self.assertLessEqual(len(short.split()), 4)
+        self.assertLessEqual(len(short), 30)
+        self.assertIn("20", short)
+        self.assertEqual(
+            thumbnails._short_cover_title("«ЗАЙДИ В ДОМ» — Stintik", "Stintik"),
+            "ЗАЙДИ В ДОМ",
+        )
+        cover_title = titles.make_cover_title(
+            "10 миллионов рублей рассчитывается за квартиру — lagoda1337", pf, 30,
+        )
+        self.assertTrue(cover_title)
+        self.assertLessEqual(len(cover_title.split()), 4)
+        self.assertLessEqual(len(cover_title), 30)
+
+    def test_stt_filter_and_hotwords_without_touching_final_audio(self):
+        from clipper import stt
+        from clipper.config import normalize_settings
+
+        self.assertIn("highpass", stt.STT_AUDIO_FILTER)
+        self.assertIn("dynaudnorm", stt.STT_AUDIO_FILTER)
+        self.assertEqual(normalize_settings({})["stt_hotwords"], "")
+        self.assertEqual(
+            normalize_settings({"stt_hotwords": "  Stintik, имба  "})["stt_hotwords"],
+            "Stintik, имба",
+        )
+        fake_res = {"text": "ок", "words": []}
+        with mock.patch.object(stt, "gpu_engine_installed", return_value=False), \
+                mock.patch.object(stt, "_transcribe_cpu", return_value=fake_res) as cpu:
+            stt.transcribe("dummy.mp4", device="auto", hotwords="Stintik")
+        cpu.assert_called_once()
+        self.assertEqual(cpu.call_args.kwargs.get("hotwords"), "Stintik")
+
+    def test_parse_silences_and_snap_cuts(self):
+        from clipper import audio_events, editor
+
+        stderr = (
+            "[silencedetect @ 0x1] silence_start: 1.3\n"
+            "[silencedetect @ 0x1] silence_end: 4.7 | silence_duration: 3.4\n"
+            "[silencedetect @ 0x1] silence_start: 8.0\n"
+            "[silencedetect @ 0x1] silence_end: 9.2 | silence_duration: 1.2\n"
+        )
+        self.assertEqual(audio_events.parse_silencedetect(stderr), [(1.3, 4.7), (8.0, 9.2)])
+        words = [
+            {"start": 0.0, "end": 1.0, "word": "привет"},
+            {"start": 5.0, "end": 6.0, "word": "пока"},
+        ]
+        keep = editor.build_keep_ranges(
+            7.0, words, cut_pauses=True, pause_min=1.6,
+            silences=[(1.3, 4.7)], min_total=1.0,
+        )
+        self.assertEqual(len(keep), 2)
+        self.assertAlmostEqual(keep[0][1], 1.38, delta=0.03)
+        self.assertAlmostEqual(keep[1][0], 4.62, delta=0.03)
+        # Без данных о тишине остаётся прежний аккуратный запас вокруг слов.
+        fallback = editor.build_keep_ranges(
+            7.0, words, cut_pauses=True, pause_min=1.6,
+            silences=[], min_total=1.0,
+        )
+        self.assertAlmostEqual(fallback[0][1], 1.18, delta=0.03)
+        self.assertAlmostEqual(fallback[1][0], 4.82, delta=0.03)
+
+    def test_stt_hotwords_field_in_settings_page(self):
+        root = Path(__file__).resolve().parents[1]
+        html = (root / "templates" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('data-setting="stt_hotwords"', html)
+        stt_src = (root / "clipper" / "stt.py").read_text(encoding="utf-8")
+        self.assertIn("STT_AUDIO_FILTER", stt_src)
+        self.assertIn("hotwords", stt_src)
+        # Финальный звук не нормализуется: loudnorm в рендере не используется.
+        editor_src = (root / "clipper" / "editor.py").read_text(encoding="utf-8")
+        self.assertNotIn("loudnorm", editor_src)
+
+
 class LongSubtitlesUiTests(unittest.TestCase):
     def test_long_mode_disables_auto_subtitles_by_default(self):
         root = Path(__file__).resolve().parents[1]

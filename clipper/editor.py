@@ -382,6 +382,37 @@ def _normalize_ranges(
     return [(a, b) for a, b in merged]
 
 
+def _silence_cut_bounds(
+    prev_end: float,
+    next_start: float,
+    silences: Optional[Sequence[Tuple[float, float]]] = None,
+    fallback_pad: float = 0.18,
+) -> Tuple[float, float]:
+    """Границы разреза паузы: по центру реальной тишины, если она есть."""
+    gap_start, gap_end = float(prev_end), float(next_start)
+    default_s = gap_start + max(0.08, float(fallback_pad))
+    default_e = gap_end - max(0.08, float(fallback_pad))
+    best = None
+    for ss, se in silences or []:
+        try:
+            a, b = float(ss), float(se)
+        except (TypeError, ValueError):
+            continue
+        lo, hi = max(a, gap_start), min(b, gap_end)
+        if hi - lo < 0.35:
+            continue
+        if best is None or (hi - lo) > best[0]:
+            best = (hi - lo, lo, hi)
+    if best is None:
+        return default_s, default_e
+    _, lo, hi = best
+    margin = min(0.08, max(0.0, (hi - lo) * 0.15))
+    cut_s, cut_e = lo + margin, hi - margin
+    if cut_e - cut_s < 0.12:
+        return default_s, default_e
+    return cut_s, cut_e
+
+
 def build_keep_ranges(
     duration: float,
     words: Optional[Sequence[dict]],
@@ -392,10 +423,12 @@ def build_keep_ranges(
     min_total: float = 6.0,
     lead: float = 0.35,
     tail: float = 0.6,
+    silences: Optional[Sequence[Tuple[float, float]]] = None,
 ) -> List[Tuple[float, float]]:
     """Строит интервалы, которые останутся в клипе.
 
     - cut_pauses: вырезает паузы длиннее pause_min (по словам транскрипта);
+    - silences: интервалы реальной тишины из звука — границы реза привязываются к ним;
     - remove_ranges: интервалы, которые нужно вырезать всегда (например, донаты);
     - если после обрезки остаётся слишком мало — возвращает фрагмент целиком.
     """
@@ -435,6 +468,13 @@ def build_keep_ranges(
             last_idx = len(blocks) - 1
             for i, (bs, be) in enumerate(blocks):
                 s = max(0.0, bs - (lead if i == 0 else 0.2))
+                if i > 0:
+                    cut_s, cut_e = _silence_cut_bounds(blocks[i - 1][1], bs, silences)
+                    if keep:
+                        prev_start = keep[-1][0]
+                        end_s = max(prev_start + 0.08, min(cut_s, bs - 0.08))
+                        keep[-1] = (prev_start, end_s)
+                    s = max(0.0, min(cut_e, bs - 0.04))
                 e = min(duration, be + (tail if i == last_idx else 0.25))
                 keep.append((s, e))
             keep = _normalize_ranges(keep, duration, min_piece=min_piece)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import subprocess
 from array import array
 from typing import List, Optional, Sequence, Tuple
@@ -162,6 +163,62 @@ def score_window(peaks: Sequence[dict], start: float, end: float) -> float:
         if b >= start and a <= end:
             best = max(best, float(pk.get("score") or 0.0))
     return best
+
+
+def parse_silencedetect(stderr: str) -> List[Tuple[float, float]]:
+    """Разбирает вывод ffmpeg silencedetect в интервалы реальной тишины."""
+    out: List[Tuple[float, float]] = []
+    start: Optional[float] = None
+    for line in str(stderr or "").splitlines():
+        m = re.search(r"silence_start:\s*([0-9.]+)", line)
+        if m:
+            try:
+                start = max(0.0, float(m.group(1)))
+            except ValueError:
+                start = None
+            continue
+        m = re.search(r"silence_end:\s*([0-9.]+)", line)
+        if m and start is not None:
+            try:
+                end = float(m.group(1))
+            except ValueError:
+                start = None
+                continue
+            if end > start + 0.05:
+                out.append((round(start, 3), round(end, 3)))
+            start = None
+    return out
+
+
+def detect_silences(
+    video_path,
+    threshold_db: float = -38.0,
+    min_silence: float = 0.7,
+    log=None,
+) -> List[Tuple[float, float]]:
+    """Находит паузы по реальной звуковой дорожке (только анализ, звук не меняется)."""
+    ff = ffmpeg_exe()
+    if not ff:
+        return []
+    cmd = [
+        ff, "-hide_banner", "-nostats", "-i", str(video_path), "-vn",
+        "-af", f"silencedetect=noise={float(threshold_db):.0f}dB:d={max(0.2, float(min_silence)):.2f}",
+        "-f", "null", "-",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=300, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if log:
+            try:
+                log(f"Анализ пауз недоступен: {exc}", "debug")
+            except Exception:
+                pass
+        return []
+    err = (proc.stderr or b"").decode("utf-8", "replace")
+    return parse_silencedetect(err)
 
 
 def zoom_times_from_peaks(

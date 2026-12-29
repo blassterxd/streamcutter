@@ -56,6 +56,9 @@ GGML_SIZE_HINTS = {
     "tiny": "75 МБ", "base": "142 МБ", "small": "466 МБ",
     "medium": "1,5 ГБ", "large-v3": "3,1 ГБ",
 }
+# Эта обработка применяется ТОЛЬКО к временной дорожке для распознавания речи.
+# Исходное аудио и итоговый ролик не изменяются.
+STT_AUDIO_FILTER = "highpass=f=80,dynaudnorm=f=250:g=15"
 
 
 def _log_call(log: LogFn, message: str, level: str = "info") -> None:
@@ -265,6 +268,7 @@ def _decode_audio_16k(media_path) -> "object":
         proc = subprocess.run(
             [
                 ffmpeg, "-v", "error", "-nostdin", "-i", str(media_path),
+                "-af", STT_AUDIO_FILTER,
                 "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "16000", "-",
             ],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600,
@@ -290,12 +294,14 @@ def _transcribe_cpu(
     model_name: str,
     language: str,
     progress_cb: Optional[Callable[[float, float], None]],
+    hotwords: str = "",
 ) -> dict:
     t0 = time.time()
     model = _get_model(model_name)
     lang = None if (not language or language.lower() in ("auto", "авто")) else language.lower()
     audio = _decode_audio_16k(media_path)
     total = float(audio.shape[0]) / 16000.0
+    prompt = str(hotwords or "").strip()[:800]
     try:
         segments, info = model.transcribe(
             audio,
@@ -305,6 +311,7 @@ def _transcribe_cpu(
             vad_parameters={"min_silence_duration_ms": 350},
             beam_size=5,
             condition_on_previous_text=False,
+            initial_prompt=(f"Слова и имена: {prompt}" if prompt else None),
         )
         words: List[dict] = []
         parts: List[str] = []
@@ -434,10 +441,13 @@ class _VulkanServer:
             pass
         self.log_path = None
 
-    def infer(self, wav_path: Path, language: str, timeout: float) -> dict:
+    def infer(self, wav_path: Path, language: str, timeout: float, prompt: str = "") -> dict:
         if not self.alive():
             self.start()
         data = {"response_format": "verbose_json", "language": language or "auto"}
+        prompt_text = str(prompt or "").strip()[:800]
+        if prompt_text:
+            data["prompt"] = f"Слова и имена: {prompt_text}"
         try:
             with open(wav_path, "rb") as f:
                 r = requests.post(
@@ -494,6 +504,7 @@ def _extract_wav_16k(media_path, wav_path: Path) -> None:
         proc = subprocess.run(
             [
                 ffmpeg, "-v", "error", "-nostdin", "-y", "-i", str(media_path),
+                "-af", STT_AUDIO_FILTER,
                 "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_path),
             ],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=900,
@@ -539,6 +550,7 @@ def _transcribe_gpu(
     language: str,
     progress_cb: Optional[Callable[[float, float], None]],
     log: LogFn = None,
+    hotwords: str = "",
 ) -> dict:
     t0 = time.time()
     tmp_dir = CACHE_DIR / "tmp"
@@ -559,7 +571,7 @@ def _transcribe_gpu(
         lang = language if language and language.lower() not in ("", "auto", "авто") else "auto"
         timeout = max(600.0, wav_seconds * 20.0)
         with server.lock:
-            data = server.infer(wav_path, lang, timeout=timeout)
+            data = server.infer(wav_path, lang, timeout=timeout, prompt=hotwords)
         words = _segments_to_words(data.get("segments"))
         text = " ".join(w["word"] for w in words).strip()
         duration = float(data.get("duration") or wav_seconds or 0.0)
@@ -590,12 +602,13 @@ def transcribe(
     progress_cb: Optional[Callable[[float, float], None]] = None,
     device: str = "auto",
     log: LogFn = None,
+    hotwords: str = "",
 ) -> dict:
     """Распознаёт речь. Возвращает {"text", "words": [{start,end,word}], "language", "duration",
     "engine": "gpu-vulkan"|"cpu"|"cpu-fallback", "elapsed"}."""
     dev = (device or "auto").lower()
     if dev == "cpu":
-        return _transcribe_cpu(media_path, model_name, language, progress_cb)
+        return _transcribe_cpu(media_path, model_name, language, progress_cb, hotwords=hotwords)
     if dev == "gpu" or (dev == "auto" and gpu_engine_installed()):
         if not gpu_engine_installed():
             raise STTError(
@@ -603,12 +616,12 @@ def transcribe(
                 "Запустите install.bat или выберите «Только CPU» в настройках."
             )
         try:
-            return _transcribe_gpu(media_path, model_name, language, progress_cb, log=log)
+            return _transcribe_gpu(media_path, model_name, language, progress_cb, log=log, hotwords=hotwords)
         except STTError as e:
             if dev == "gpu":
                 raise
             _log_call(log, f"GPU-распознавание недоступно ({e}) — перехожу на CPU", "warn")
-            res = _transcribe_cpu(media_path, model_name, language, progress_cb)
+            res = _transcribe_cpu(media_path, model_name, language, progress_cb, hotwords=hotwords)
             res["engine"] = "cpu-fallback"
             return res
-    return _transcribe_cpu(media_path, model_name, language, progress_cb)
+    return _transcribe_cpu(media_path, model_name, language, progress_cb, hotwords=hotwords)
