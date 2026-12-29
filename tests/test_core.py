@@ -2866,6 +2866,51 @@ class ShortsNoCoverTests(unittest.TestCase):
             self.assertEqual(jpgs, [])
 
 
+class IntroAndMusicFilterTests(unittest.TestCase):
+    def test_analyze_chat_skips_intro_zone_and_fills_requested_count(self):
+        from clipper.chat_analyzer import analyze_chat
+
+        msgs = []
+        # Яркий, но бесполезный чат в стартовой зоне (приветствие/заставка).
+        for i in range(0, 180):
+            msgs.append({"t": float(i), "user": f"start{i % 15}", "text": "ахаха", "emotes": 1})
+        # Спокойная активность после стартовой зоны.
+        for i in range(190, 760, 2):
+            msgs.append({
+                "t": float(i), "user": f"v{i % 20}",
+                "text": "норм" if i % 6 else "ахаха", "emotes": 0,
+            })
+        res = analyze_chat(msgs, 760.0, {
+            "clip_count": 10, "clip_min_sec": 25, "clip_max_sec": 55,
+            "donation_mode": "cut", "keep_interesting": False,
+        })
+        self.assertEqual(len(res["moments"]), 10, res["warnings"])
+        for m in res["moments"]:
+            self.assertGreaterEqual(m["start"], 180.0)
+        self.assertGreaterEqual(res["stats"]["intro_skipped"], 1)
+        self.assertGreaterEqual(res["stats"]["fallback_count"], 1)
+        self.assertTrue(any("стартов" in w for w in res["warnings"]))
+
+    def test_low_speech_music_rejected_but_normal_speech_passes(self):
+        from clipper import pipeline
+
+        music_words = [
+            {"start": 43.64, "end": 43.69, "word": "У"},
+            {"start": 43.69, "end": 43.92, "word": "меня"},
+            {"start": 44.21, "end": 44.48, "word": "такое"},
+            {"start": 46.3, "end": 46.88, "word": "лицо"},
+        ]
+        hit, info = pipeline._low_speech_info(music_words, 55.0, "У меня такое лицо")
+        self.assertTrue(hit, info)
+        normal = [
+            {"start": i * 0.4, "end": i * 0.4 + 0.3, "word": "слово"}
+            for i in range(100)
+        ]
+        miss, info2 = pipeline._low_speech_info(normal, 55.0, "нормальная речь")
+        self.assertFalse(miss, info2)
+        self.assertLess(info["wps"], 0.3)
+
+
 class PipelineLongModeOrderTests(unittest.TestCase):
     def test_long_mode_is_defined_before_first_use(self):
         root = Path(__file__).resolve().parents[1]
@@ -2893,7 +2938,10 @@ class UpgradeFromClaudeTests(unittest.TestCase):
         from clipper import thumbnails
 
         font_path = thumbnails._find_font(thumbnails._TITLE_FONT_FILES)
-        font = ImageFont.truetype(font_path, 56)
+        try:
+            font = ImageFont.truetype(font_path, 56)
+        except OSError:
+            self.skipTest("в CI нет TrueType-шрифта для проверки переносов")
         draw = ImageDraw.Draw(Image.new("RGB", (10, 10)))
         full_width = draw.textlength("ЗАЙДИ В ДОМ", font=font)
         # Ширина, при которой «ЗАЙДИ В» уже влезает, а целиком строка — нет.

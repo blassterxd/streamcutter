@@ -416,16 +416,20 @@ def analyze_chat(
 
     candidates = []
     greeting_skipped = 0
+    intro_skipped = 0
+    intro_limit_sec = stream_start.intro_limit(duration)
     for s in candidate_starts:
         e = min(duration, s + target)
         stat = window_stats(s, e)
         score = stat["score"]
+        donation_blocked = False
         if donation_mode == "cut" and don_cut_ranges:
             pen = 0.0
             for a, b in don_cut_ranges:
                 pen += overlap_len(s, e, a, b)
             if pen > 0:
                 score -= pen * 60.0
+                donation_blocked = True
         i0 = max(0, int(s // BIN_SEC))
         i1 = min(nbins - 1, int((e - 1e-6) // BIN_SEC)) if e > s else i0
         w_greet = greet_prefix[i1 + 1] - greet_prefix[i0] if i1 >= i0 else 0
@@ -437,8 +441,15 @@ def analyze_chat(
         if greeting:
             greeting_skipped += 1
             score -= max(500.0, abs(score) * 1.5 + 100.0)
+        # Вся стартовая зона стрима (приветствие, музыкальная заставка) — не хайлайт,
+        # даже если чат там активен и формально не пишет только «привет».
+        early_intro = s < intro_limit_sec - 1e-6
+        if early_intro and not stat["donations"]:
+            intro_skipped += 1
         candidates.append({
-            "start": s, "end": e, "score": score, "stat": stat, "greeting": greeting,
+            "start": s, "end": e, "score": score, "stat": stat,
+            "greeting": greeting, "early_intro": early_intro,
+            "donation_blocked": donation_blocked,
         })
 
     # адаптивный порог
@@ -452,17 +463,47 @@ def analyze_chat(
 
     selected: List[dict] = []
     min_distance = target * 0.8
+
+    def _can_add(cand: dict, gap: Optional[float] = None) -> bool:
+        center = (cand["start"] + cand["end"]) / 2.0
+        need = float(min_distance if gap is None else gap)
+        return not any(
+            abs(center - ((x["start"] + x["end"]) / 2.0)) < need
+            for x in selected
+        )
+
     for cand in sorted(candidates, key=lambda c: (-c["score"], c["start"])):
-        if cand.get("greeting"):
+        if cand.get("greeting") or cand.get("early_intro"):
+            continue
+        if donation_mode == "cut" and cand.get("donation_blocked"):
             continue
         if cand["score"] < threshold:
             break
-        center = (cand["start"] + cand["end"]) / 2.0
-        if any(abs(center - ((x["start"] + x["end"]) / 2.0)) < min_distance for x in selected):
+        if not _can_add(cand):
             continue
         selected.append(cand)
         if len(selected) >= clip_count and donation_mode != "separate":
             break
+
+    # Если сильных пиков меньше, чем просил пользователь, добираем спокойные окна
+    # вне стартовой зоны, чтобы не отдавать один клип вместо десяти. Сначала
+    # держим комфортный разнос, затем при нехватке чуть ослабляем его.
+    if len(selected) < clip_count and donation_mode != "separate":
+        for factor in (0.8, 0.65, 0.5):
+            if len(selected) >= clip_count:
+                break
+            gap = max(1.0, target * factor)
+            for cand in sorted(candidates, key=lambda c: (-c["score"], c["start"])):
+                if len(selected) >= clip_count:
+                    break
+                if cand.get("greeting") or cand.get("early_intro") or cand.get("donation_blocked"):
+                    continue
+                if cand in selected or cand["score"] <= 0:
+                    continue
+                if not _can_add(cand, gap):
+                    continue
+                cand["fallback"] = True
+                selected.append(cand)
 
     # --- режим «донаты отдельными клипами» ---
     if donation_mode == "separate" and donations:
@@ -519,6 +560,8 @@ def analyze_chat(
                 reasons.append("★ интересный донат")
             else:
                 reasons.append("рядом донат")
+        if cand.get("fallback"):
+            reasons.append("дополнительное окно: сильных пиков чата не хватило")
         kind = cand.get("kind") or "chat"
         if kind == "donation":
             d = cand.get("donation") or {}
@@ -549,16 +592,29 @@ def analyze_chat(
         "peak_score": round(max(scores), 1),
         "moments": len(moments),
         "greeting_skipped": greeting_skipped,
+        "intro_skipped": intro_skipped,
+        "intro_limit_sec": round(intro_limit_sec, 1),
+        "fallback_count": sum(1 for c in selected if c.get("fallback")),
     }
     if greeting_skipped:
         warnings.append(
             f"Исключено окон в начале стрима с приветствиями чата: {greeting_skipped}."
         )
+    if intro_skipped:
+        warnings.append(
+            f"Исключена стартовая зона стрима (первые {intro_limit_sec:.0f} с): "
+            f"окон — {intro_skipped}; музыкальная заставка/приветствие не станут клипом."
+        )
+    if len(moments) < clip_count and moments:
+        warnings.append(
+            f"Найдено клипов: {len(moments)} из {clip_count} запрошенных — "
+            "в VOD не хватило непересекающихся окон вне стартовой зоны."
+        )
     if not moments:
-        if greeting_skipped:
+        if greeting_skipped or intro_skipped:
             warnings.append(
-                "В начале стрима чат в основном приветствует стримера — такие окна исключены. "
-                "Попробуйте другой VOD или увеличьте число клипов."
+                "В начале стрима только приветствие/заставка, а позже не нашлось подходящих окон. "
+                "Попробуйте другой VOD или уменьшите длину клипа."
             )
         else:
             warnings.append(

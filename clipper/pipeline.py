@@ -41,6 +41,10 @@ class GreetingWindowRejected(Exception):
     """Кандидат оказался приветствием/началом стрима — пропускаем без рендера."""
 
 
+class LowSpeechRejected(Exception):
+    """В окне почти нет речи (музыка/заставка) — пропускаем без рендера."""
+
+
 def _greeting_speech_info(
     words: Sequence[dict],
     shift: float,
@@ -72,6 +76,44 @@ def _greeting_speech_info(
         return False, {}
     total = max(float(total_duration or 0.0), a_e)
     return stream_start.is_greeting_window(a_s, a_e, total, words=abs_words)
+
+
+def _low_speech_info(words: Sequence[dict], duration: float, transcript: str = "") -> Tuple[bool, dict]:
+    """Определяет музыкальную заставку/пустое окно: почти нет речи или она только в конце."""
+    dur = max(0.1, float(duration or 0.0))
+    items = []
+    for w in words or []:
+        text = str(w.get("word") or "").strip()
+        if not text:
+            continue
+        try:
+            ws = float(w.get("start", 0.0) or 0.0)
+            we = max(ws, float(w.get("end", ws) or ws))
+        except (TypeError, ValueError):
+            continue
+        items.append((ws, we, text))
+    items.sort(key=lambda x: x[0])
+    n = len(items)
+    wps = n / dur
+    text = transcript or " ".join(t for _, _, t in items)
+    letters = re.findall(r"[A-Za-zА-Яа-яЁё]", text)
+    latin = sum(1 for ch in letters if "a" <= ch.lower() <= "z")
+    latin_ratio = latin / float(max(1, len(letters)))
+    leading = items[0][0] if items else dur
+    speech_ratio = sum(max(0.0, we - ws) for ws, we, _ in items) / dur
+    low = bool(
+        dur >= 20.0
+        and (
+            wps < 0.30
+            or speech_ratio < 0.10
+            or (leading >= max(12.0, dur * 0.30) and wps < 1.0)
+            or (latin_ratio > 0.55 and wps < 0.9)
+        )
+    )
+    return low, {
+        "words": n, "wps": round(wps, 2), "leading_sec": round(leading, 1),
+        "speech_ratio": round(speech_ratio, 3), "latin_ratio": round(latin_ratio, 2),
+    }
 
 
 def _pause_point(job) -> None:
@@ -654,6 +696,12 @@ def process_media(
         )
         if hit:
             raise GreetingWindowRejected(ginfo)
+
+    # --- отбраковка музыкальной заставки/пустого окна в коротких VOD-клипах ---
+    if not long_mode and str(ctx.get("source_type") or "") == "vod":
+        low_hit, low_info = _low_speech_info(words, duration, transcript)
+        if low_hit:
+            raise LowSpeechRejected(low_info)
 
     # --- мат в исходном таймлайне ---
     prof_raw: List[Tuple[float, float]] = []
@@ -1428,6 +1476,7 @@ def _run_vod(
     errors: List[str] = []
     used_titles: set = set()
     greeting_skipped = 0
+    low_speech_skipped = 0
 
     for i, moment in enumerate(moments):
         if job.cancelled:
@@ -1506,6 +1555,13 @@ def _run_vod(
                 f"Момент {i + 1} ({fmt_ts(start)}) пропущен: речь похожа на приветствие в начале стрима",
                 "warn",
             )
+        except LowSpeechRejected as low_exc:
+            low_speech_skipped += 1
+            log(
+                f"Момент {i + 1} ({fmt_ts(start)}) пропущен: в окне почти нет речи "
+                f"(музыка/заставка; {low_exc.args[0] if low_exc.args else ''})",
+                "warn",
+            )
         except PipelineError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -1514,12 +1570,23 @@ def _run_vod(
         finally:
             _cleanup(wd)
 
+    if low_speech_skipped:
+        log(
+            f"Пропущено музыкальных/пустых моментов: {low_speech_skipped}. "
+            f"Клипов создано: {len(results)} из {n}.",
+            "warn" if len(results) < n else "info",
+        )
     if not results and errors:
         raise PipelineError("Не удалось обработать ни один момент. Первая ошибка: " + errors[0])
     if not results and greeting_skipped:
         raise PipelineError(
             "Все найденные моменты оказались приветствием/началом стрима — "
             "попробуйте другой VOD или увеличьте число клипов."
+        )
+    if not results and low_speech_skipped:
+        raise PipelineError(
+            "Все найденные моменты оказались музыкальной заставкой или почти без речи — "
+            "попробуйте другой VOD или увеличивайте длину клипа."
         )
     return results
 
