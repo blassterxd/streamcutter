@@ -53,6 +53,11 @@ DEFAULTS = {
     "llm_base_url": "https://api.openai.com/v1",
     "llm_api_key": "",
     "llm_model": "gpt-4o-mini",
+    "llm_timeout": 30,            # таймаут запроса к LLM, сек (5–180)
+    "llm_cache": True,            # кэшировать ответы LLM по одинаковому запросу
+    "audio_prescan": True,        # анализировать громкость/реакции до выбора моментов
+    "audio_prescan_max_minutes": 180,  # не сканировать звук у VOD длиннее, мин
+    "cover_variants": True,       # сохранять 3 варианта обложки для выбора/A-B
     # Ускорение на видеокарте
     "stt_device": "auto",         # auto | gpu (Vulkan) | cpu (faster-whisper)
     "encoder": "auto",            # auto | gpu (AMF/NVENC/QSV) | cpu (libx264)
@@ -162,6 +167,14 @@ def normalize_settings(raw: dict) -> dict:
     s["llm_base_url"] = base[:300]
     s["llm_api_key"] = str(s.get("llm_api_key") or "").strip()[:400]
     s["llm_model"] = str(s.get("llm_model") or DEFAULTS["llm_model"]).strip()[:120] or DEFAULTS["llm_model"]
+    s["llm_timeout"] = _as_float(s.get("llm_timeout", DEFAULTS["llm_timeout"]), DEFAULTS["llm_timeout"], 5.0, 180.0)
+    s["llm_cache"] = _as_bool(s.get("llm_cache", DEFAULTS["llm_cache"]), DEFAULTS["llm_cache"])
+    s["audio_prescan"] = _as_bool(s.get("audio_prescan", DEFAULTS["audio_prescan"]), DEFAULTS["audio_prescan"])
+    s["audio_prescan_max_minutes"] = _as_int(
+        s.get("audio_prescan_max_minutes", DEFAULTS["audio_prescan_max_minutes"]),
+        DEFAULTS["audio_prescan_max_minutes"], 1, 480,
+    )
+    s["cover_variants"] = _as_bool(s.get("cover_variants", DEFAULTS["cover_variants"]), DEFAULTS["cover_variants"])
 
     s["stt_device"] = _as_choice(s["stt_device"], DEFAULTS["stt_device"], ("auto", "gpu", "cpu"))
     s["encoder"] = _as_choice(s["encoder"], DEFAULTS["encoder"], ("auto", "gpu", "cpu"))

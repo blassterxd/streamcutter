@@ -317,6 +317,21 @@ def analyze_chat(
     bins_don = [0] * nbins
     bins_greet = [0] * nbins
     bins_text = [0] * nbins
+    bins_audio = [0.0] * nbins
+    audio_peaks = list(opts.get("audio_peaks") or [])
+    for pk in audio_peaks:
+        try:
+            ps = float(pk.get("start", pk.get("time", 0.0)) or 0.0)
+            pe = float(pk.get("end", ps) or ps)
+            if pe <= ps:
+                pe = ps + 2.5
+            sc = max(0.0, min(1.0, float(pk.get("score") or 0.0)))
+        except (TypeError, ValueError):
+            continue
+        i0 = max(0, int(ps // BIN_SEC))
+        i1 = min(nbins - 1, int(pe // BIN_SEC))
+        for bi in range(i0, i1 + 1):
+            bins_audio[bi] = max(bins_audio[bi], sc)
 
     for m in msgs:
         idx = min(nbins - 1, max(0, int(m["t"] / BIN_SEC)))
@@ -347,6 +362,7 @@ def analyze_chat(
             + bins_emotes[i] * 0.6
             + bins_hype[i] * 0.9
             + bins_caps[i] * 0.8
+            + bins_audio[i] * 12.0
         )
         bin_score[i] = score
 
@@ -388,7 +404,8 @@ def analyze_chat(
         candidate_starts.append(max_start)
 
     def window_stats(start: float, end: float) -> dict:
-        stat = {"score": 0.0, "msgs": 0, "unique": set(), "emote_only": 0, "hype": 0, "caps": 0, "donations": []}
+        stat = {"score": 0.0, "msgs": 0, "unique": set(), "emote_only": 0, "hype": 0, "caps": 0,
+                "audio_hits": 0, "audio_peak": 0.0, "donations": []}
         i0 = max(0, int(start // BIN_SEC))
         i1 = min(nbins - 1, int((end - 1e-6) // BIN_SEC))
         for i in range(i0, i1 + 1):
@@ -398,6 +415,9 @@ def analyze_chat(
             stat["emote_only"] += bins_emote_only[i]
             stat["hype"] += bins_hype[i]
             stat["caps"] += bins_caps[i]
+            if bins_audio[i] > 0.05:
+                stat["audio_hits"] += 1
+            stat["audio_peak"] = max(stat["audio_peak"], bins_audio[i])
         stat["donations"] = [d for d in donations if start - 1.0 <= d["t"] <= end]
         return stat
 
@@ -536,12 +556,77 @@ def analyze_chat(
         return msgs[lo:hi]
 
     avg_msgs_per_window = len(msgs) * (target / max(duration, 1.0))
+
+    def _refine_bounds(cand: dict) -> Tuple[float, float]:
+        orig_s = round(max(0.0, min(float(cand["start"]), max(0.0, duration - target))), 2)
+        orig_e = round(min(duration, orig_s + target), 2)
+        if cand.get("kind") == "donation":
+            return orig_s, orig_e
+        s, e = orig_s, orig_e
+        length = max(clip_min, min(clip_max, e - s))
+        event_t = None
+        best_sc = 0.0
+        for pk in audio_peaks:
+            try:
+                ps = float(pk.get("start", pk.get("time", 0.0)) or 0.0)
+                pe = float(pk.get("end", ps) or ps)
+                if pe <= ps:
+                    pe = ps + 2.5
+                if pe < s or ps > e:
+                    continue
+                sc = float(pk.get("score") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if sc > best_sc:
+                best_sc = sc
+                event_t = max(s, min(e, (ps + pe) / 2.0))
+        if event_t is None:
+            i0 = max(0, int(s // BIN_SEC))
+            i1 = min(nbins - 1, int((e - 1e-6) // BIN_SEC))
+            if i1 >= i0:
+                idx = max(range(i0, i1 + 1), key=lambda i: bin_score[i])
+                event_t = min(e, max(s, (idx + 0.5) * BIN_SEC))
+        if event_t is not None:
+            ns = event_t - length * 0.35
+            low = 0.0 if cand.get("donations") else intro_limit_sec
+            ns = max(low, min(max(0.0, duration - length), ns))
+            new_s, new_e = ns, min(duration, ns + length)
+            # Слегка подрезаем пустые края (до 15% с каждой стороны), сохраняя событие и clip_min.
+            act = [m["t"] for m in msgs if new_s - 1.0 <= m["t"] <= new_e + 1.0]
+            for pk in audio_peaks:
+                try:
+                    ps = float(pk.get("start", pk.get("time", 0.0)) or 0.0)
+                    pe = float(pk.get("end", ps) or ps)
+                    pt = float(pk.get("time", (ps + pe) / 2.0) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if new_s <= pt <= new_e:
+                    act.append(pt)
+            if act:
+                first, last = min(act), max(act)
+                if first > new_s + 2.5:
+                    new_s = min(new_s + length * 0.15, first - 1.0)
+                if last < new_e - 2.5:
+                    new_e = max(new_e - length * 0.15, last + 1.5)
+                if new_e - new_s < clip_min:
+                    new_e = min(duration, new_s + clip_min)
+                if new_e - new_s > clip_max:
+                    new_e = new_s + clip_max
+            s, e = new_s, new_e
+        if donation_mode == "cut" and don_cut_ranges:
+            for a, b in don_cut_ranges:
+                if overlap_len(s, e, a, b) > 0.05:
+                    return orig_s, orig_e
+        return s, e
+
     for cand in sorted(selected, key=lambda c: c["start"]):
-        start = round(max(0.0, min(cand["start"], max(0.0, duration - target))), 2)
-        end = round(min(duration, start + target), 2)
+        start, end = _refine_bounds(cand)
+        start = round(max(0.0, min(start, max(0.0, duration - 5.0))), 2)
+        end = round(min(duration, end), 2)
         if end - start < 5.0:
             continue
-        stat = cand["stat"]
+        changed = abs(start - float(cand["start"])) > 0.05 or abs(end - float(cand["end"])) > 0.05
+        stat = window_stats(start, end) if changed else cand["stat"]
         wmsgs = slice_msgs(start, end)
         reasons: List[str] = []
         if wmsgs:
@@ -549,6 +634,8 @@ def analyze_chat(
             if ratio >= 1.2:
                 reasons.append(f"всплеск чата ×{ratio:.1f} к среднему")
             reasons.append(f"{len(wmsgs)} сообщений, {len(stat['unique'])} зрителей")
+        if stat.get("audio_hits"):
+            reasons.append(f"громкие реакции/смех: {stat['audio_hits']} участк.")
         if stat["emote_only"] >= 3 or stat["hype"] >= 5:
             reasons.append("шквал эмоций в чате")
         if stat["caps"] >= 4:
@@ -562,6 +649,8 @@ def analyze_chat(
                 reasons.append("рядом донат")
         if cand.get("fallback"):
             reasons.append("дополнительное окно: сильных пиков чата не хватило")
+        if changed:
+            reasons.append("окно выровнено вокруг события (завязка → кульминация → развязка)")
         kind = cand.get("kind") or "chat"
         if kind == "donation":
             d = cand.get("donation") or {}

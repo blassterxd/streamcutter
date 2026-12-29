@@ -671,8 +671,24 @@ def _get_rembg_session():
             return None
         try:
             from rembg import new_session
-            _REMBG_SESSION = new_session("u2netp")
-            return _REMBG_SESSION
+            # Если модель для сегментации человека уже скачана — она даёт более
+            # чистую вырезку; иначе используем лёгкую u2netp (без докачки 168 МБ).
+            candidates = []
+            try:
+                model_file = Path.home() / ".rembg" / "models" / "u2net_human_seg" / "u2net_human_seg.onnx"
+                if model_file.is_file():
+                    candidates.append("u2net_human_seg")
+            except Exception:
+                pass
+            candidates.append("u2netp")
+            last_exc = None
+            for name in candidates:
+                try:
+                    _REMBG_SESSION = new_session(name)
+                    return _REMBG_SESSION
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+            raise last_exc or RuntimeError("rembg session unavailable")
         except Exception:
             _REMBG_FAILED = True
             return None
@@ -1543,10 +1559,41 @@ def _darken_left(img):
     return Image.alpha_composite(img, overlay)
 
 
-def _compose_right_panel(img, bg_source):
+def _document_like_ratio(img) -> float:
+    """Доля почти белых/серых пикселей — таблицы, документы и скриншоты не лучший фон."""
+    try:
+        import numpy as np
+        from PIL import Image
+
+        arr = np.asarray(img.convert("RGB").resize((160, 90)), dtype=np.float32)
+        mx = arr.max(axis=2)
+        mn = arr.min(axis=2)
+        lum = arr.mean(axis=2)
+        sat = (mx - mn) / np.maximum(1.0, mx)
+        return float(np.mean((lum > 185) & (sat < 0.22)))
+    except Exception:
+        return 0.0
+
+
+def _theme_accent(text: str):
+    """Подбирает акцент обложки под сюжет: деньги, игры, хоррор, реакции."""
+    low = (text or "").lower()
+    if any(w in low for w in ("миллион", "рубл", "деньг", "бизнес", "квартир", "студи", "доход", "цена", "$", "€")):
+        return (255, 190, 40)  # золото
+    if any(w in low for w in ("хоррор", "ужас", "страш", "монстр", "зомби", "кров", "смерт")):
+        return (255, 55, 75)   # красный
+    if any(w in low for w in ("реакц", "смотр", "обзор", "видео", "фильм", "сериал")):
+        return (64, 210, 255)  # циан
+    if any(w in low for w in ("дота", "кс", "cs2", "игр", "стрим", "катка", "ранкед", "побед")):
+        return (255, 185, 45)
+    return _AMBER
+
+
+def _compose_right_panel(img, bg_source, accent=None):
     """Дизайнерская правая панель: глубокий градиент, цветной свет и диагональный срез."""
     from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
+    accent = accent or _AMBER
     base = img.convert("RGBA").copy()
     # Текстура фона едва заметна (22%), чтобы не просвечивали чужие окна и таблицы.
     texture = bg_source.convert("RGB").resize((W, H), Image.LANCZOS).filter(ImageFilter.GaussianBlur(28))
@@ -1554,20 +1601,21 @@ def _compose_right_panel(img, bg_source):
     texture = ImageEnhance.Brightness(texture).enhance(0.42)
     grad = Image.new("RGB", (1, H))
     gd = ImageDraw.Draw(grad)
+    ar, ag, ab = [int(v) for v in accent[:3]]
     for y in range(H):
         t = y / max(1, H - 1)
         gd.point((0, y), fill=(
-            int(34 + (12 - 34) * t),
-            int(27 + (11 - 27) * t),
-            int(68 + (28 - 68) * t),
+            int(30 + (10 - 30) * t),
+            int(26 + (10 - 26) * t),
+            int(64 + (26 - 64) * t),
         ))
     solid = grad.resize((W, H))
-    panel = Image.blend(texture, solid, 0.78).convert("RGBA")
+    panel = Image.blend(texture, solid, 0.80).convert("RGBA")
 
     glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     gd = ImageDraw.Draw(glow)
     gd.ellipse([int(W * 0.62), int(-H * 0.32), int(W * 1.12), int(H * 0.68)], fill=_rgba(_PURPLE, 130))
-    gd.ellipse([int(W * 0.70), int(H * 0.34), int(W * 1.15), int(H * 1.16)], fill=_rgba(_ORANGE, 95))
+    gd.ellipse([int(W * 0.70), int(H * 0.34), int(W * 1.15), int(H * 1.16)], fill=_rgba((ar, ag, ab), 95))
     gd.ellipse([int(W * 0.54), int(-H * 0.18), int(W * 0.86), int(H * 0.44)], fill=_rgba(_CYAN, 62))
     glow = glow.filter(ImageFilter.GaussianBlur(105))
     panel = Image.alpha_composite(panel, glow).convert("RGBA")
@@ -1577,11 +1625,11 @@ def _compose_right_panel(img, bg_source):
     ImageDraw.Draw(mask).polygon([(top_x, 0), (W, 0), (W, H), (bottom_x, H)], fill=255)
     panel.putalpha(mask)
     base.alpha_composite(panel)
-    accent = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ad = ImageDraw.Draw(accent)
-    ad.line([(top_x, 0), (bottom_x, H)], fill=_rgba(_AMBER, 235), width=5)
+    line = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ad = ImageDraw.Draw(line)
+    ad.line([(top_x, 0), (bottom_x, H)], fill=_rgba((ar, ag, ab), 240), width=5)
     ad.line([(top_x + 8, 0), (bottom_x + 8, H)], fill=_rgba(_WHITE, 45), width=2)
-    base.alpha_composite(accent)
+    base.alpha_composite(line)
     return base
 
 
@@ -1606,6 +1654,7 @@ def make_long_preview(
     avoid_ranges: Optional[Sequence[Tuple[float, float]]] = None,
     cover_title: Optional[str] = None,
     reaction_times: Optional[Sequence[float]] = None,
+    variant: int = 0,
 ) -> bool:
     """Создаёт YouTube-обложку 1280×720: короткий заголовок, удачный кадр и стример."""
     try:
@@ -1671,7 +1720,6 @@ def make_long_preview(
             if _is_plain_frame(prepared):
                 bg_score *= 0.35
             try:
-                import numpy as _np
                 from PIL import ImageStat as _IS
                 _lum = float(_IS.Stat(prepared.convert("L")).mean[0])
                 _sat = float(_IS.Stat(prepared.convert("HSV")).mean[1])
@@ -1681,6 +1729,9 @@ def make_long_preview(
                     bg_score *= 0.84
             except Exception:
                 pass
+            doc_ratio = _document_like_ratio(prepared)
+            if doc_ratio > 0.16:
+                bg_score *= max(0.30, 1.0 - doc_ratio * 1.25)
             candidates.append({
                 "time": float(t),
                 "img": prepared,
@@ -1698,7 +1749,8 @@ def make_long_preview(
         candidates.sort(key=lambda c: -c["score"])
         # Лицо/эмоцию и фон выбираем раздельно: стример может быть выразительнее
         # в одном кадре, а интересный фон (без вебкамеры и плашек) — в другом.
-        bg_best = max(candidates, key=lambda c: (float(c.get("bg_score") or 0.0), -float(c["time"])))
+        bg_ranked = sorted(candidates, key=lambda c: (-float(c.get("bg_score") or 0.0), float(c["time"])))
+        bg_best = bg_ranked[min(max(0, int(variant or 0)), len(bg_ranked) - 1)]
         face_order = sorted(
             candidates,
             key=lambda c: (-float(c.get("face_score") or 0.0), -float(c.get("bg_score") or 0.0)),
@@ -1782,14 +1834,15 @@ def make_long_preview(
                 except Exception as e:  # noqa: BLE001
                     _log(log, f"Превью: не удалось перекадрировать фон ({e})", "debug")
             graded = _apply_color_grade(base_frame)
-        img = _compose_right_panel(graded.convert("RGBA"), graded)
+        theme_accent = _theme_accent(clean_title)
+        img = _compose_right_panel(graded.convert("RGBA"), graded, accent=theme_accent)
         img = _darken_left(img)
         img = _darken_bottom(img)
 
         sticker = None
         if cutout_img is not None:
             try:
-                sticker = _make_streamer_sticker(cutout_img, max_height=660.0, max_width=620.0)
+                sticker = _make_streamer_sticker(cutout_img, accent=theme_accent, max_height=660.0, max_width=620.0)
             except Exception as e:  # noqa: BLE001
                 _log(log, f"Превью: стикер стримера не создан ({e})", "debug")
                 sticker = None

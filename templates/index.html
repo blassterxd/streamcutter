@@ -432,6 +432,10 @@
             <span>API-ключ <em class="muted">(хранится локально в settings.json)</em></span>
             <input type="password" data-setting="llm_api_key" placeholder="sk-…" spellcheck="false" autocomplete="new-password">
           </label>
+          <label class="field">
+            <span>Таймаут запроса к LLM, сек <em class="muted">(5–180)</em></span>
+            <input type="number" data-setting="llm_timeout" min="5" max="180" step="1">
+          </label>
           <label class="switch-field">
             <input type="checkbox" data-setting="llm_autodetect">
             <span class="switch" aria-hidden="true"></span>

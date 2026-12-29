@@ -1074,6 +1074,7 @@ def process_media(
 
     # --- превью-обложка 1280×720 для длинных видео ---
     preview_rel = ""
+    preview_variants: List[str] = []
     if long_mode and final_path.is_file():
         preview_path = final_path.with_name(final_path.stem + "_preview.jpg")
         preview_at = ctx.get("preview_at_sec")
@@ -1110,17 +1111,43 @@ def process_media(
         if preview_ok:
             preview_rel = preview_path.relative_to(OUTPUT_DIR).as_posix()
             log(f"Превью 1280×720: {preview_rel}")
+            if settings.get("cover_variants", True):
+                try:
+                    main_opt = preview_path.with_name(preview_path.stem + "_opt1.jpg")
+                    shutil.copyfile(preview_path, main_opt)
+                    opts = [main_opt]
+                    for vi in (1, 2):
+                        opt_path = preview_path.with_name(preview_path.stem + f"_opt{vi + 1}.jpg")
+                        if thumbnails.make_long_preview(
+                            final_path, opt_path, title,
+                            channel=ctx.get("channel_display") or ctx.get("channel") or "",
+                            minutes=total_dur / 60.0,
+                            duration_sec=final_dur,
+                            at_sec=preview_at_val,
+                            log=log,
+                            avoid_ranges=avoid_ranges,
+                            cover_title=bundle.get("cover_title") or "",
+                            reaction_times=[float(h["time"]) for h in highlights if h.get("time") is not None],
+                            variant=vi,
+                        ):
+                            opts.append(opt_path)
+                    preview_variants = [p.relative_to(OUTPUT_DIR).as_posix() for p in opts]
+                    log(f"Варианты обложки для A/B: {len(preview_variants)}")
+                except Exception as e:  # noqa: BLE001
+                    log(f"Варианты обложки не созданы: {e}", "debug")
 
     # --- вертикальные Shorts из лучших речевых моментов ---
     shorts_list: List[dict] = []
     make_shorts = bool(settings.get("make_shorts", True)) and not ctx.get("no_shorts")
-    if long_mode and make_shorts and final_path.is_file():
+    source_type = str(ctx.get("source_type") or "")
+    can_shorts = long_mode or source_type in ("vod", "clip", "local")
+    if can_shorts and make_shorts and final_path.is_file():
         setp(0.95, "Вертикальные Shorts")
         try:
             shorts_list = shorts.generate_shorts(
                 job, settings, final_path, out_dir, title, mapped_words, pf,
                 total_duration=final_dur,
-                count=int(ctx.get("shorts_count") or 2),
+                count=int(ctx.get("shorts_count") or (2 if long_mode else 1)),
                 subtitles_enabled=subtitles_enabled,
                 censor_enabled=censor_enabled,
                 log=log,
@@ -1189,6 +1216,7 @@ def process_media(
         "file": final_path.relative_to(OUTPUT_DIR).as_posix(),
         "thumbnail": thumb_rel,
         "preview": preview_rel,
+        "preview_variants": preview_variants,
         "description_file": description_rel,
         "metadata_embedded": bool(meta_ok),
         "duration": round(final_dur, 2),
@@ -1427,6 +1455,51 @@ def _fetch_chat(
     return messages
 
 
+def _audio_prescan_vod(job, settings: dict, video_id: str, duration: float, log) -> List[dict]:
+    """Предварительный анализ громкости VOD с кэшем по video_id/длительности."""
+    if not settings.get("audio_prescan", True):
+        return []
+    max_min = float(settings.get("audio_prescan_max_minutes") or 0.0)
+    if max_min > 0 and float(duration) > max_min * 60.0:
+        log(f"Аудио-анализ VOD пропущен: длительность больше {max_min:g} мин (настройка audio_prescan_max_minutes)", "debug")
+        return []
+    cache_dir = CACHE_DIR / "audio_prescan"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_dir / f"{video_id}_{int(round(float(duration or 0)))}.json"
+    try:
+        if cache_file.is_file():
+            peaks = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(peaks, list):
+                log(f"Звук VOD взят из кэша: реакций — {len(peaks)}", "debug")
+                return peaks
+    except Exception:
+        pass
+    wd = _workdir(f"audio_{video_id}")
+    try:
+        job.set_progress(35, "Анализ громкости звука VOD")
+        path = editor.download_vod_audio(
+            video_id, wd,
+            timeout=min(1800, max(180, int(float(duration or 0) / 2.0))),
+            log=log, cancel_cb=lambda: bool(job.cancelled),
+        )
+        if not path:
+            return []
+        peaks = audio_events.analyze_audio_energy(path, log=log)
+        try:
+            cache_file.write_text(json.dumps(peaks, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+        log(f"Звук VOD: найдено громких реакций — {len(peaks)}")
+        return peaks
+    except Exception as e:  # noqa: BLE001
+        if job.cancelled:
+            raise JobCancelled("Задача отменена пользователем") from e
+        log(f"Предварительный анализ звука VOD не удался: {e} — работаю по чату", "warn")
+        return []
+    finally:
+        _cleanup(wd)
+
+
 # ---------------------------------------------------------------------------
 # Режим «Хайлайты из VOD»
 # ---------------------------------------------------------------------------
@@ -1452,7 +1525,8 @@ def _run_vod(
     if job.cancelled:
         return []
 
-    job.set_progress(36, "Анализ чата и поиск моментов")
+    audio_peaks = _audio_prescan_vod(job, settings, video_id, duration, log)
+    job.set_progress(36, "Анализ чата и звука, поиск моментов")
     analysis = analyze_chat(
         messages,
         duration,
@@ -1464,6 +1538,7 @@ def _run_vod(
             "keep_interesting": bool(settings.get("donation_keep_interesting", True)),
             "donation_window_before": 4.0,
             "donation_window_after": 14.0,
+            "audio_peaks": audio_peaks,
         },
     )
     for warning in analysis.get("warnings") or []:
@@ -1644,7 +1719,8 @@ def _run_long(
     if job.cancelled:
         return []
 
-    job.set_progress(32, "Поиск длинных тем в чате")
+    audio_peaks = _audio_prescan_vod(job, settings, video_id, duration, log)
+    job.set_progress(32, "Поиск длинных тем в чате и звуке")
     count_txt = "авто" if long_count <= 0 else str(long_count)
     if long_minutes <= 0:
         log(f"Ищу длинные окна: авто-длительность (8–60 мин), количество роликов: {count_txt}")
@@ -1657,6 +1733,7 @@ def _run_long(
             "long_count": long_count,
             "donation_mode": settings.get("donation_mode"),
             "keep_interesting": bool(settings.get("donation_keep_interesting", True)),
+            "audio_peaks": audio_peaks,
         },
     )
     for warning in analysis.get("warnings") or []:
@@ -1821,7 +1898,8 @@ def _run_long_draft(
     messages = _fetch_chat(job, settings, gql, video_id, duration, 8.0, 30.0)
     if job.cancelled:
         return []
-    job.set_progress(30, "Поиск длинных тем в чате")
+    audio_peaks = _audio_prescan_vod(job, settings, video_id, duration, log)
+    job.set_progress(30, "Поиск длинных тем в чате и звуке")
     analysis = find_long_windows(
         messages, duration,
         options={
@@ -1829,6 +1907,7 @@ def _run_long_draft(
             "long_count": long_count,
             "donation_mode": settings.get("donation_mode"),
             "keep_interesting": bool(settings.get("donation_keep_interesting", True)),
+            "audio_peaks": audio_peaks,
         },
     )
     for warning in analysis.get("warnings") or []:
@@ -2310,7 +2389,8 @@ def render_shorts_for_record(job, settings: dict, record_id: str) -> List[dict]:
 # ---------------------------------------------------------------------------
 # Точка входа
 # ---------------------------------------------------------------------------
-def _local_chunks(words: Sequence[dict], duration: float, settings: dict) -> List[Tuple[float, float]]:
+def _local_chunks(words: Sequence[dict], duration: float, settings: dict,
+                  audio_peaks: Optional[Sequence[dict]] = None) -> List[Tuple[float, float]]:
     """Разбивает локальный файл на длинные окна (от 8 минут) по настройкам."""
     dur = float(duration or 0.0)
     if dur <= 1.0:
@@ -2376,6 +2456,36 @@ def _local_chunks(words: Sequence[dict], duration: float, settings: dict) -> Lis
         s, e = max(0.0, float(bounds[i])), min(dur, float(bounds[i + 1]))
         if e - s > 0.5:
             out.append((round(s, 2), round(e, 2)))
+    # Сдвигаем окна к громким реакциям/смеху, сохраняя длину и не накладывая соседей.
+    if audio_peaks and len(out) > 1:
+        refined: List[Tuple[float, float]] = []
+        for idx, (s, e) in enumerate(out):
+            length = e - s
+            best_t, best_sc = None, 0.0
+            for pk in audio_peaks:
+                try:
+                    ps = float(pk.get("start", pk.get("time", 0.0)) or 0.0)
+                    pe = float(pk.get("end", ps) or ps)
+                    sc = float(pk.get("score") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if pe <= ps:
+                    pe = ps + 2.5
+                if pe < s or ps > e:
+                    continue
+                if sc > best_sc:
+                    best_sc = sc
+                    best_t = (max(ps, s) + min(pe, e)) / 2.0
+            if best_t is not None:
+                ns = max(0.0, min(dur - length, best_t - length * 0.35))
+                ne = ns + length
+                prev_end = refined[-1][1] if refined else 0.0
+                next_start = out[idx + 1][0] if idx + 1 < len(out) else dur
+                if ns < prev_end - 0.5 or ne > next_start + 0.5:
+                    ns, ne = s, e
+                s, e = ns, ne
+            refined.append((round(s, 2), round(e, 2)))
+        out = [item for item in refined if item[1] - item[0] > 0.5]
     return out or [(0.0, dur)]
 
 
@@ -2548,7 +2658,15 @@ def _run_local_vod(job, settings: dict, params: dict) -> List[dict]:
         if settings.get("censor_enabled", True):
             raise PipelineError(f"Не удалось распознать речь для цензуры: {e}") from e
         log(f"Распознавание речи недоступно: {e}", "warn")
-    chunks = _local_chunks(words, duration, settings)
+    local_peaks = []
+    try:
+        job.set_progress(27, "Анализ громкости локального файла")
+        local_peaks = audio_events.analyze_audio_energy(src, log=log)
+        if local_peaks:
+            log(f"Локальный файл: громких реакций — {len(local_peaks)}")
+    except Exception as e:  # noqa: BLE001
+        log(f"Анализ звука локального файла не удался: {e}", "debug")
+    chunks = _local_chunks(words, duration, settings, audio_peaks=local_peaks)
     log(f"Локальный файл: окон для рендера — {len(chunks)} ({fmt_ts(duration)})")
     if params.get("draft"):
         log("Локальный файл: готовлю черновики перед рендером")

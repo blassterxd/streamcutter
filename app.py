@@ -715,6 +715,13 @@ def api_history_preview(record_id: str):
     )
     if not ok:
         return jsonify({"error": "Не удалось пересобрать обложку"}), 500
+    # Старые варианты A/B относятся к прежней обложке — не даём им подменять новую версию.
+    for idx in (1, 2, 3):
+        old_opt = preview.with_name(preview.stem + f"_opt{idx}.jpg")
+        try:
+            old_opt.unlink(missing_ok=True)
+        except OSError:
+            pass
     return jsonify({"ok": True, "preview_url": "/media/" + str(item["preview"]).replace("\\", "/")})
 
 
@@ -732,6 +739,15 @@ def api_history_preview_options(record_id: str):
     if dur <= 1.0:
         return jsonify({"error": "Неизвестная длительность ролика"}), 400
     options = []
+    # Если варианты уже сохранены при рендере — показываем их сразу (A/B).
+    stored = []
+    for idx in (1, 2, 3):
+        opt_path = preview.with_name(preview.stem + f"_opt{idx}.jpg")
+        if opt_path.is_file():
+            rel = opt_path.relative_to(OUTPUT_DIR).as_posix()
+            stored.append({"index": idx, "time": round(dur * 0.5, 1), "url": "/media/" + rel})
+    if len(stored) >= 2:
+        return jsonify({"ok": True, "options": stored})
     for idx, frac in enumerate((0.18, 0.48, 0.78), 1):
         t = max(0.6, min(dur - 0.5, dur * frac))
         opt_path = preview.with_name(preview.stem + f"_opt{idx}.jpg")
@@ -740,6 +756,7 @@ def api_history_preview_options(record_id: str):
             channel=str(item.get("channel_display") or item.get("channel") or ""),
             minutes=dur / 60.0, duration_sec=dur, at_sec=t, log=None,
             cover_title=str(item.get("cover_title") or ""),
+            variant=idx - 1,
         )
         if ok:
             rel = opt_path.relative_to(OUTPUT_DIR).as_posix()

@@ -213,11 +213,46 @@ def probe_media(path) -> Dict[str, object]:
 # Скачивание (yt-dlp)
 # ---------------------------------------------------------------------------
 def _find_downloaded(workdir: Path, stem: str) -> Optional[Path]:
-    for ext in ("mp4", "mkv", "ts", "webm", "mov"):
+    for ext in ("mp4", "mkv", "ts", "webm", "mov", "m4a", "mp3", "opus", "ogg", "aac", "wav"):
         p = workdir / f"{stem}.{ext}"
         if p.is_file() and p.stat().st_size > 0:
             return p
     return None
+
+
+def download_vod_audio(
+    video_id: str,
+    workdir,
+    timeout: int = 600,
+    log: LogFn = None,
+    cancel_cb: Optional[Callable[[], bool]] = None,
+) -> Optional[Path]:
+    """Скачивает только звук VOD (для предварительного анализа реакций)."""
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    url = f"https://www.twitch.tv/videos/{video_id}"
+    out_tmpl = str(workdir / "prescan.%(ext)s")
+    ffmpeg = ffmpeg_exe()
+    if not ffmpeg:
+        return None
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "--no-playlist", "--newline", "--no-colors",
+        "--ffmpeg-location", ffmpeg_dir(),
+        "--retries", "2", "--fragment-retries", "5",
+        "--socket-timeout", "20",
+        "-f", "worstaudio/bestaudio",
+        "-o", out_tmpl, url,
+    ]
+    try:
+        proc = _run(cmd, timeout=timeout, cancel_cb=cancel_cb)
+    except Exception as e:  # noqa: BLE001
+        _log(log, f"Предварительный аудио-анализ: не удалось скачать звук ({e})", "debug")
+        return None
+    if proc.returncode != 0:
+        _log(log, "Предварительный аудио-анализ: yt-dlp не скачал звук", "debug")
+        return None
+    return _find_downloaded(workdir, "prescan")
 
 
 def _base_ytdlp_cmd(max_height: int = 1080) -> List[str]:

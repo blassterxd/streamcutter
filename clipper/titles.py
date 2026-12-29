@@ -2,19 +2,60 @@
 """Генерация названий, описаний и хештегов: LLM (OpenAI-совместимый API) + офлайн-фолбэк."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
 import zlib
+from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
 import requests
 
 from .chat_analyzer import STOPWORDS
+from .config import DATA_DIR
 from .local_llm import resolve_llm_config
 from .profanity import ProfanityFilter, strip_whisper_noise
 
 LogFn = Optional[Callable[[str, str], None]]
+
+_LLM_CACHE_LOCK = threading.Lock()
+
+
+def _llm_cache_path() -> Path:
+    return DATA_DIR / "llm_cache.json"
+
+
+def _llm_cache_get(key: str) -> Optional[dict]:
+    try:
+        path = _llm_cache_path()
+        if not path.is_file():
+            return None
+        with _LLM_CACHE_LOCK:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        val = data.get(key) if isinstance(data, dict) else None
+        return dict(val) if isinstance(val, dict) else None
+    except Exception:
+        return None
+
+
+def _llm_cache_put(key: str, value: dict) -> None:
+    try:
+        path = _llm_cache_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _LLM_CACHE_LOCK:
+            data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            if not isinstance(data, dict):
+                data = {}
+            data[key] = dict(value)
+            if len(data) > 300:
+                for old in list(data.keys())[: len(data) - 300]:
+                    data.pop(old, None)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(path)
+    except Exception:
+        pass
 
 SYSTEM_PROMPT = """Ты — редактор вирусных коротких видео с Twitch (Shorts, Reels, TikTok, клипы).
 Придумай для фрагмента один цепляющий, но честный заголовок на русском языке — как у популярных нарезок Twitch.
@@ -236,14 +277,21 @@ def _llm_request(settings: dict, system_prompt: str, user_prompt: str,
         "temperature": 0.8,
         "max_tokens": 500,
     }
+    timeout = max(5.0, float(settings.get("llm_timeout") or 30.0))
+    cache_on = bool(settings.get("llm_cache", False))
+    cache_key = hashlib.sha1(f"{model}|{base}|{system_prompt}|{user_prompt}".encode("utf-8")).hexdigest()
+    if cache_on:
+        cached = _llm_cache_get(cache_key)
+        if cached is not None:
+            return cached
     if cancel_cb is None:
-        r = requests.post(url, headers=headers, json=payload, timeout=60)
+        r = requests.post(url, headers=headers, json=payload, timeout=timeout)
     else:
         box = {}
 
         def _post() -> None:
             try:
-                box["resp"] = requests.post(url, headers=headers, json=payload, timeout=60)
+                box["resp"] = requests.post(url, headers=headers, json=payload, timeout=timeout)
             except Exception as exc:  # noqa: BLE001
                 box["err"] = exc
 
@@ -269,13 +317,18 @@ def _llm_request(settings: dict, system_prompt: str, user_prompt: str,
         try:
             obj = json.loads(match.group(0))
             if isinstance(obj, dict):
+                if cache_on:
+                    _llm_cache_put(cache_key, obj)
                 return obj
         except json.JSONDecodeError:
             pass
     # запасной разбор: первая непустая строка как заголовок
     first_line = next((ln.strip() for ln in content.splitlines() if ln.strip()), "")
     if first_line:
-        return {"title": first_line, "description": "", "hashtags": []}
+        result = {"title": first_line, "description": "", "hashtags": []}
+        if cache_on:
+            _llm_cache_put(cache_key, result)
+        return result
     raise RuntimeError("пустой ответ LLM")
 
 

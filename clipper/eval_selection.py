@@ -222,11 +222,94 @@ def evaluate_all(sets: Optional[Sequence[dict]] = None) -> dict:
     return {"ok": True, "count": len(results), "summary": summary, "results": results}
 
 
+def add_reference_entry(raw: dict) -> dict:
+    """Добавляет ручной эталон (в т.ч. длинные окна с чатом) в reference_sets.json."""
+    if not isinstance(raw, dict):
+        raise ValueError("эталон должен быть JSON-объектом")
+    duration = float(raw.get("duration") or 0.0)
+    expected = []
+    for pair in raw.get("expected") or []:
+        try:
+            s, e = float(pair[0]), float(pair[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if e > s + 1.0 and 0.0 <= s < e <= max(duration + 1.0, e):
+            expected.append([round(s, 2), round(e, 2)])
+    if duration <= 0 or not expected:
+        raise ValueError("нужны duration > 0 и корректные expected-окна")
+    entry = dict(raw)
+    entry["name"] = str(raw.get("name") or f"manual_{len(load_reference_sets()) + 1}")
+    entry["duration"] = duration
+    entry["expected"] = expected
+    entry["source"] = raw.get("source") or "manual"
+    sets = load_reference_sets()
+    sets = [s for s in sets if str(s.get("name") or "") != entry["name"]]
+    sets.append(entry)
+    save_reference_sets(sets)
+    return entry
+
+
+def quality_statistics() -> dict:
+    """Сводка по истории, эталонам и оценкам пользователей."""
+    items = load_history()
+    by_mode: Dict[str, dict] = {}
+    for rec in items:
+        mode = str(rec.get("mode") or "other")
+        info = by_mode.setdefault(mode, {"count": 0, "duration_sum": 0.0, "with_shorts": 0})
+        info["count"] += 1
+        try:
+            info["duration_sum"] += float(rec.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            pass
+        if rec.get("shorts"):
+            info["with_shorts"] += 1
+    for info in by_mode.values():
+        info["avg_duration"] = round(info["duration_sum"] / max(1, info["count"]), 1)
+        info.pop("duration_sum", None)
+    feedback = {"up": 0, "down": 0, "by_mode": {}}
+    try:
+        from . import feedback as fb_mod
+        for entry in fb_mod.load_feedback():
+            rating = int(entry.get("rating") or 0)
+            if rating > 0:
+                feedback["up"] += 1
+            elif rating < 0:
+                feedback["down"] += 1
+            mode = str((entry.get("meta") or {}).get("mode") or (entry.get("record") or {}).get("mode") or "other")
+            bm = feedback["by_mode"].setdefault(mode, {"up": 0, "down": 0})
+            if rating > 0:
+                bm["up"] += 1
+            elif rating < 0:
+                bm["down"] += 1
+    except Exception:
+        pass
+    refs = load_reference_sets()
+    return {
+        "records": len(items),
+        "by_mode": by_mode,
+        "feedback": feedback,
+        "references": len(refs),
+        "long_references": sum(1 for r in refs if r.get("kind") == "long" or r.get("messages")),
+    }
+
+
 def _main(argv: Sequence[str]) -> int:
     if "--build-starter" in argv:
         sets = build_starter_sets(limit=3)
         save_reference_sets(sets)
         print(f"Сохранено эталонных наборов: {len(sets)} ({REFERENCE_PATH})")
+    if "--stats" in argv:
+        print(json.dumps(quality_statistics(), ensure_ascii=False, indent=2))
+        return 0
+    if "--add-reference" in argv:
+        idx = list(argv).index("--add-reference")
+        if idx + 1 >= len(argv):
+            print("Укажите путь к JSON-файлу эталона")
+            return 2
+        raw = json.loads(Path(argv[idx + 1]).read_text(encoding="utf-8"))
+        entry = add_reference_entry(raw)
+        print(f"Добавлен эталон «{entry['name']}» ({len(entry['expected'])} окон)")
+        return 0
     result = evaluate_all()
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
