@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from . import audio_censor, audio_events, chapters, editor, feedback, long_edits, shorts, stt, subtitles, thumbnails, titles, youtube_source
+from . import audio_censor, audio_events, chapters, editor, feedback, long_edits, shorts, stt, stream_start, subtitles, thumbnails, titles, youtube_source
 from .chat_analyzer import (
     MIN_LONG_SECONDS,
     SPEECH_DONATION_RE,
@@ -35,6 +35,43 @@ PERIOD_RU = {"day": "за сутки", "week": "за неделю", "month": "з
 
 class PipelineError(RuntimeError):
     """Понятная пользователю ошибка пайплайна."""
+
+
+class GreetingWindowRejected(Exception):
+    """Кандидат оказался приветствием/началом стрима — пропускаем без рендера."""
+
+
+def _greeting_speech_info(
+    words: Sequence[dict],
+    shift: float,
+    abs_start: float,
+    abs_end: float,
+    total_duration: float,
+) -> Tuple[bool, dict]:
+    """Проверяет распознанную речь окна на приветствие (таймкоды слов — относительно raw)."""
+    if not words:
+        return False, {}
+    sh = float(shift or 0.0)
+    a_s = float(abs_start or 0.0)
+    a_e = max(a_s, float(abs_end or 0.0))
+    span = max(0.0, a_e - a_s)
+    abs_words = []
+    for w in words:
+        try:
+            ws = float(w.get("start", 0.0) or 0.0)
+            we = max(ws, float(w.get("end", ws) or ws))
+        except (TypeError, ValueError):
+            continue
+        if we <= sh + 0.01 or ws >= sh + span - 0.01:
+            continue
+        item = dict(w)
+        item["start"] = round(a_s + (ws - sh), 3)
+        item["end"] = round(a_s + (we - sh), 3)
+        abs_words.append(item)
+    if not abs_words:
+        return False, {}
+    total = max(float(total_duration or 0.0), a_e)
+    return stream_start.is_greeting_window(a_s, a_e, total, words=abs_words)
 
 
 def _pause_point(job) -> None:
@@ -602,6 +639,19 @@ def process_media(
             if censor_enabled:
                 raise PipelineError(f"Не удалось распознать речь для цензуры мата: {e}") from e
             log(f"Распознавание речи недоступно: {e}", "warn")
+
+    # --- отбраковка приветствия/старта стрима после распознавания речи ---
+    guard = ctx.get("greeting_guard")
+    if isinstance(guard, dict) and words:
+        hit, ginfo = _greeting_speech_info(
+            words,
+            float(guard.get("shift") or 0.0),
+            float(guard.get("start") or 0.0),
+            float(guard.get("end") or 0.0),
+            float(guard.get("duration") or 0.0),
+        )
+        if hit:
+            raise GreetingWindowRejected(ginfo)
 
     # --- мат в исходном таймлайне ---
     prof_raw: List[Tuple[float, float]] = []
@@ -1341,6 +1391,7 @@ def _run_vod(
     results: List[dict] = []
     errors: List[str] = []
     used_titles: set = set()
+    greeting_skipped = 0
 
     for i, moment in enumerate(moments):
         if job.cancelled:
@@ -1402,11 +1453,23 @@ def _run_vod(
                 "donations_rel": donations_rel,
                 "score": moment.get("score"),
                 "vod_time": f"{fmt_ts(start)}–{fmt_ts(end)}",
+                "greeting_guard": {
+                    "shift": 0.0,
+                    "start": start,
+                    "end": end,
+                    "duration": duration,
+                },
             }
             date_part = (meta.get("created_at") or "")[:10] or "video"
             out_dir = OUTPUT_DIR / (creator_login or "vod") / "vod" / f"{video_id}_{date_part}"
             rec = process_media(job, settings, raw, wd, out_dir, i + 1, ctx, used_titles, (base_pct, base_pct + span))
             results.append(rec)
+        except GreetingWindowRejected:
+            greeting_skipped += 1
+            log(
+                f"Момент {i + 1} ({fmt_ts(start)}) пропущен: речь похожа на приветствие в начале стрима",
+                "warn",
+            )
         except PipelineError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -1417,6 +1480,11 @@ def _run_vod(
 
     if not results and errors:
         raise PipelineError("Не удалось обработать ни один момент. Первая ошибка: " + errors[0])
+    if not results and greeting_skipped:
+        raise PipelineError(
+            "Все найденные моменты оказались приветствием/началом стрима — "
+            "попробуйте другой VOD или увеличьте число клипов."
+        )
     return results
 
 
@@ -1484,6 +1552,7 @@ def _run_long(
     results: List[dict] = []
     errors: List[str] = []
     used_titles: set = set()
+    greeting_skipped = 0
 
     for i, moment in enumerate(moments):
         if job.cancelled:
@@ -1565,11 +1634,23 @@ def _run_long(
                 "target_window": (shift, shift + (end - start)),
                 "window_shift": shift,
                 "shorts_count": 2,
+                "greeting_guard": {
+                    "shift": shift,
+                    "start": start,
+                    "end": end,
+                    "duration": duration,
+                },
             }
             date_part = (meta.get("created_at") or "")[:10] or "video"
             out_dir = OUTPUT_DIR / (creator_login or "vod") / "long" / f"{video_id}_{date_part}"
             rec = process_media(job, settings, raw, wd, out_dir, i + 1, ctx, used_titles, (base_pct, base_pct + span))
             results.append(rec)
+        except GreetingWindowRejected:
+            greeting_skipped += 1
+            log(
+                f"Ролик {i + 1} ({fmt_ts(start)}) пропущен: речь похожа на приветствие в начале стрима",
+                "warn",
+            )
         except PipelineError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -1580,6 +1661,10 @@ def _run_long(
 
     if not results and errors:
         raise PipelineError("Не удалось обработать ни один длинный фрагмент. Первая ошибка: " + errors[0])
+    if not results and greeting_skipped:
+        raise PipelineError(
+            "Все найденные длинные окна оказались приветствием/началом стрима — попробуйте другой VOD."
+        )
     return results
 
 
@@ -1634,6 +1719,7 @@ def _run_long_draft(
     date_part = (meta.get("created_at") or "")[:10] or "video"
     results: List[dict] = []
     errors: List[str] = []
+    greeting_skipped = 0
     for i, moment in enumerate(moments):
         if job.cancelled:
             break
@@ -1674,6 +1760,16 @@ def _run_long_draft(
                 if not is_noise_word(str(w.get("word", "")))
             ]
             transcript = strip_whisper_noise(tr.get("text") or "")
+            _is_greet, _g_info = _greeting_speech_info(words, shift, start, end, duration)
+            if _is_greet:
+                greeting_skipped += 1
+                log(
+                    f"Черновик {i + 1} ({fmt_ts(start)}–{fmt_ts(end)}) пропущен: "
+                    "речь похожа на приветствие в начале стрима",
+                    "warn",
+                )
+                shutil.rmtree(dd, ignore_errors=True)
+                continue
             (dd / "stt.json").write_text(
                 json.dumps({"words": words, "transcript": transcript}, ensure_ascii=False),
                 encoding="utf-8",
@@ -1788,6 +1884,7 @@ def _run_long_draft(
                 "chat_msgs": ctx["chat_msgs"],
                 "chat_users": ctx["chat_users"],
                 "frame_options": frames,
+                "greeting_warning": False,
                 "render_settings": safe_settings,
             }
             (dd / "draft.json").write_text(json.dumps(draft_meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1809,6 +1906,10 @@ def _run_long_draft(
             shutil.rmtree(dd, ignore_errors=True)
     if not results and errors:
         raise PipelineError("Не удалось подготовить черновики: " + errors[0])
+    if not results and greeting_skipped:
+        raise PipelineError(
+            "Все найденные длинные окна оказались приветствием/началом стрима — попробуйте другой VOD."
+        )
     return results
 
 
@@ -2191,10 +2292,14 @@ def _run_local_draft(job, settings: dict, src: Path, display_name: str, duration
                 if float(w.get("end", 0.0) or 0.0) > cs and float(w.get("start", 0.0) or 0.0) < ce
             ]
             chunk_text = " ".join(str(w.get("word") or "") for w in chunk_words)[:4000] or transcript[:4000]
+            chunk_greeting, _g_info = stream_start.is_greeting_window(cs, ce, duration, words=chunk_words)
+            local_reasons = ["Локальный видеофайл"]
+            if chunk_greeting:
+                local_reasons.append("Похоже на приветствие в начале стрима")
             ctx = {
                 "channel": "local", "channel_display": stem, "game": "", "kind": "long",
                 "duration_minutes": round(max(0.1, (ce - cs) / 60.0), 1),
-                "reasons": ["Локальный видеофайл"], "top_phrase": "", "top_words": [],
+                "reasons": local_reasons, "top_phrase": "", "top_words": [],
                 "chat_samples": [], "transcript": chunk_text, "original_title": display_name,
                 "amount": "", "source_type": "local", "vod_time": f"{fmt_ts(cs)}–{fmt_ts(ce)}",
                 "source_url": "",
@@ -2230,7 +2335,8 @@ def _run_local_draft(job, settings: dict, src: Path, display_name: str, duration
                 "topic": bundle.get("topic") or "",
                 "long_kind": bundle.get("long_kind") or "topic",
                 "source_query": "",
-                "reasons": ["Локальный видеофайл"],
+                "reasons": local_reasons,
+                "greeting_warning": bool(chunk_greeting),
                 "score": None,
                 "top_phrase": "",
                 "top_words": [],

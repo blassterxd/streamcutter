@@ -2490,5 +2490,116 @@ class FeedbackTests(unittest.TestCase):
                 self.assertIn("rating-reason", js)
 
 
+class StreamStartFilterTests(unittest.TestCase):
+    def test_detects_greeting_chat_and_speech(self):
+        from clipper import stream_start
+
+        chat = [
+            {"t": float(i), "user": f"u{i}", "text": text}
+            for i, text in enumerate([
+                "привет", "здарова", "привет чат", "хай", "доброе утро",
+                "ку", "hello", "с возвращением", "привет", "как дела",
+            ])
+        ]
+        hit, info = stream_start.is_greeting_window(0, 40, 600, chat_messages=chat)
+        self.assertTrue(hit, info)
+        late, _ = stream_start.is_greeting_window(300, 340, 600, chat_messages=chat)
+        self.assertFalse(late)
+
+        greeting_words = [
+            {"word": word, "start": i * 0.35, "end": i * 0.35 + 0.25}
+            for i, word in enumerate("Привет чат как дела рад вас видеть".split())
+        ]
+        speech_hit, speech_info = stream_start.is_greeting_window(0, 20, 600, words=greeting_words)
+        self.assertTrue(speech_hit, speech_info)
+
+    def test_analyze_chat_skips_greeting_start(self):
+        msgs = [
+            {"t": float(i % 50), "user": f"greet{i}", "emotes": 0,
+             "text": ["привет", "здарова", "доброе утро", "хай", "с возвращением"][i % 5]}
+            for i in range(80)
+        ]
+        hype = ["АХАХАХА", "ору", "клип срочно", "ЖЕСТЬ", "ЧТО ЭТО БЫЛО", "топ"]
+        for j in range(120):
+            msgs.append({
+                "t": 300.0 + (j % 36) * 0.5,
+                "user": f"viewer{j % 40}",
+                "text": hype[j % len(hype)],
+                "emotes": 1 if j % 3 == 0 else 0,
+            })
+        res = analyze_chat(msgs, 600.0, {
+            "clip_count": 1, "clip_min_sec": 25, "clip_max_sec": 40,
+            "donation_mode": "cut",
+        })
+        moments = res["moments"]
+        self.assertTrue(moments, res["warnings"])
+        self.assertGreaterEqual(moments[0]["start"], 250.0)
+        self.assertLessEqual(moments[0]["start"], 310.0)
+        self.assertGreater(res["stats"].get("greeting_skipped", 0), 0)
+        self.assertTrue(any("приветств" in w for w in res["warnings"]))
+
+    def test_find_long_windows_skips_greeting_start(self):
+        from clipper.chat_analyzer import find_long_windows
+
+        msgs = [
+            {"t": float(i % 55), "user": f"greet{i}", "emotes": 0,
+             "text": ["привет", "здарова", "доброе утро", "хай"][i % 4]}
+            for i in range(80)
+        ]
+        for t in range(500, 1100, 4):
+            msgs.append({
+                "t": float(t),
+                "user": f"viewer{t % 20}",
+                "text": "обсуждаем интересную историю" if t % 8 else "ахаха",
+                "emotes": 0,
+            })
+        res = find_long_windows(msgs, 1200.0, {
+            "long_minutes": 8, "long_count": 1, "donation_mode": "keep",
+        })
+        moments = res["moments"]
+        self.assertTrue(moments, res["warnings"])
+        for m in moments:
+            self.assertGreater(m["start"], 200.0)
+        self.assertGreater(res["stats"].get("greeting_skipped", 0), 0)
+        self.assertTrue(any("приветств" in w for w in res["warnings"]))
+
+    def test_pick_short_windows_skips_greeting(self):
+        from clipper import shorts
+
+        words = []
+        for i, word in enumerate("Привет чат как дела рад вас видеть спасибо что зашли".split()):
+            words.append({"word": word, "start": i * 0.5, "end": i * 0.5 + 0.4})
+        phrase = "Что случилось? Он реально сделал это невозможное сегодня вечером в прямом эфире!".split()
+        for i, word in enumerate(phrase * 4):
+            t = 50.0 + i * 0.55
+            words.append({"word": word, "start": t, "end": t + 0.45})
+        wins = shorts.pick_short_windows(
+            words, 120.0, count=1, window_sec=38.0, min_sec=24.0,
+        )
+        self.assertEqual(len(wins), 1)
+        self.assertGreaterEqual(wins[0][0], 40.0)
+
+    def test_greeting_speech_guard_with_shift(self):
+        from clipper import pipeline
+
+        words = [
+            {"word": "Привет", "start": 10.2, "end": 10.5},
+            {"word": "чат", "start": 10.6, "end": 10.9},
+            {"word": "друзья", "start": 11.0, "end": 11.4},
+        ]
+        hit, info = pipeline._greeting_speech_info(words, 10.0, 500.0, 535.0, 1200.0)
+        self.assertTrue(hit, info)
+        not_hit, _ = pipeline._greeting_speech_info([], 10.0, 500.0, 535.0, 1200.0)
+        self.assertFalse(not_hit)
+
+    def test_greeting_warning_ui_hooks(self):
+        root = Path(__file__).resolve().parents[1]
+        js = (root / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("greeting_warning", js)
+        self.assertIn("greeting-warning", js)
+        pipe = (root / "clipper" / "pipeline.py").read_text(encoding="utf-8")
+        self.assertIn("GreetingWindowRejected", pipe)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

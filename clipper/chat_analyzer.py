@@ -13,6 +13,8 @@ import re
 from collections import Counter
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from . import stream_start
+
 BIN_SEC = 5.0
 MIN_LONG_SECONDS = 480.0  # минимальная длина длинного ролика — 8 минут
 
@@ -313,12 +315,18 @@ def analyze_chat(
     bins_caps = [0] * nbins
     bins_hype = [0] * nbins
     bins_don = [0] * nbins
+    bins_greet = [0] * nbins
+    bins_text = [0] * nbins
 
     for m in msgs:
         idx = min(nbins - 1, max(0, int(m["t"] / BIN_SEC)))
         bins_msgs[idx] += 1
         bins_users[idx].add(m["user"])
         text = m["text"]
+        if text.strip():
+            bins_text[idx] += 1
+            if stream_start.is_greeting_chat_text(text):
+                bins_greet[idx] += 1
         has_letters = bool(re.search(r"[a-zA-Zа-яА-ЯёЁ0-9]", text))
         if m["emotes"] > 0:
             bins_emotes[idx] += 1
@@ -358,6 +366,12 @@ def analyze_chat(
         # донат — сильный самостоятельный повод для клипа: бонус должен
         # перебивать адаптивный порог даже на фоне крупных пиков чата
         bin_score[idx] += boost_bonus
+
+    greet_prefix = [0]
+    text_prefix = [0]
+    for i in range(nbins):
+        greet_prefix.append(greet_prefix[-1] + bins_greet[i])
+        text_prefix.append(text_prefix[-1] + bins_text[i])
 
     # --- скользящее окно длиной target ---
     width_bins = max(1, int(round(target / BIN_SEC)))
@@ -401,6 +415,7 @@ def analyze_chat(
         return max(0.0, min(b, d) - max(a, c))
 
     candidates = []
+    greeting_skipped = 0
     for s in candidate_starts:
         e = min(duration, s + target)
         stat = window_stats(s, e)
@@ -411,7 +426,20 @@ def analyze_chat(
                 pen += overlap_len(s, e, a, b)
             if pen > 0:
                 score -= pen * 60.0
-        candidates.append({"start": s, "end": e, "score": score, "stat": stat})
+        i0 = max(0, int(s // BIN_SEC))
+        i1 = min(nbins - 1, int((e - 1e-6) // BIN_SEC)) if e > s else i0
+        w_greet = greet_prefix[i1 + 1] - greet_prefix[i0] if i1 >= i0 else 0
+        w_text = text_prefix[i1 + 1] - text_prefix[i0] if i1 >= i0 else 0
+        greeting = (
+            not stat["donations"]
+            and stream_start.chat_greeting_signal(s, duration, w_greet, w_text, e)
+        )
+        if greeting:
+            greeting_skipped += 1
+            score -= max(500.0, abs(score) * 1.5 + 100.0)
+        candidates.append({
+            "start": s, "end": e, "score": score, "stat": stat, "greeting": greeting,
+        })
 
     # адаптивный порог
     scores = [c["score"] for c in candidates] or [0.0]
@@ -425,6 +453,8 @@ def analyze_chat(
     selected: List[dict] = []
     min_distance = target * 0.8
     for cand in sorted(candidates, key=lambda c: (-c["score"], c["start"])):
+        if cand.get("greeting"):
+            continue
         if cand["score"] < threshold:
             break
         center = (cand["start"] + cand["end"]) / 2.0
@@ -518,12 +548,23 @@ def analyze_chat(
         "threshold": round(threshold, 1),
         "peak_score": round(max(scores), 1),
         "moments": len(moments),
+        "greeting_skipped": greeting_skipped,
     }
-    if not moments:
+    if greeting_skipped:
         warnings.append(
-            "Не найдено достаточно выраженных пиков активности чата. "
-            "Попробуйте увеличить количество клипов или взять другой VOD."
+            f"Исключено окон в начале стрима с приветствиями чата: {greeting_skipped}."
         )
+    if not moments:
+        if greeting_skipped:
+            warnings.append(
+                "В начале стрима чат в основном приветствует стримера — такие окна исключены. "
+                "Попробуйте другой VOD или увеличьте число клипов."
+            )
+        else:
+            warnings.append(
+                "Не найдено достаточно выраженных пиков активности чата. "
+                "Попробуйте увеличить количество клипов или взять другой VOD."
+            )
     return {"moments": moments, "donations": donations, "stats": stats, "warnings": warnings}
 
 
@@ -600,11 +641,17 @@ def find_long_windows(
     bins_users: List[set] = [set() for _ in range(nbins)]
     bins_bonus = [0.0] * nbins
     bins_score = [0.0] * nbins
+    bins_greet = [0] * nbins
+    bins_text = [0] * nbins
     for m in msgs:
         idx = min(nbins - 1, max(0, int(m["t"] / BIN_SEC)))
         bins_msgs[idx] += 1
         bins_users[idx].add(m["user"])
         text = str(m.get("text") or "")
+        if text.strip():
+            bins_text[idx] += 1
+            if stream_start.is_greeting_chat_text(text):
+                bins_greet[idx] += 1
         bonus = 0.35 * min(int(m.get("emotes") or 0), 4)
         if len(text) >= 6 and text.isupper():
             bonus += 0.6
@@ -626,8 +673,12 @@ def find_long_windows(
     for v in bins_score:
         prefix.append(prefix[-1] + v)
     active_prefix = [0]
+    greet_prefix = [0]
+    text_prefix = [0]
     for i in range(nbins):
         active_prefix.append(active_prefix[-1] + (1 if bins_msgs[i] > 0 else 0))
+        greet_prefix.append(greet_prefix[-1] + bins_greet[i])
+        text_prefix.append(text_prefix[-1] + bins_text[i])
 
     def score_slice(a: float, b: float) -> float:
         i0 = max(0, int(a // BIN_SEC))
@@ -662,7 +713,19 @@ def find_long_windows(
             if donation_mode == "cut" and don_ranges:
                 penalty = sum(overlap_len(s, e, c, d) for c, d in don_ranges) * 80.0
                 score -= penalty
-            out.append({"start": s, "end": e, "score": score, "raw_score": total, "coverage": coverage})
+            w_greet = greet_prefix[i1] - greet_prefix[i0] if i1 > i0 else 0
+            w_text = text_prefix[i1] - text_prefix[i0] if i1 > i0 else 0
+            has_donation = any(s - 1.0 <= d["t"] <= e for d in donations)
+            greeting = (
+                not has_donation
+                and stream_start.chat_greeting_signal(s, duration, w_greet, w_text, e)
+            )
+            if greeting:
+                score -= max(500.0, abs(total) * 1.5 + 100.0)
+            out.append({
+                "start": s, "end": e, "score": score, "raw_score": total,
+                "coverage": coverage, "greeting": greeting,
+            })
         return out
 
     auto_info = None
@@ -715,17 +778,18 @@ def find_long_windows(
         # сильных и независимых длинных окон, сколько реально есть в VOD.
         # Порог — не ниже 60% от лучшего окна, чат активен минимум в половине
         # окна; максимум 5 роликов, чтобы не перегружать обработку.
-        best_cand_score = max((c["score"] for c in candidates), default=0.0)
+        usable = [c for c in candidates if not c.get("greeting")]
+        best_cand_score = max((c["score"] for c in usable), default=0.0)
         if best_cand_score > 0:
             score_threshold = best_cand_score * 0.60
             pool = [
-                c for c in candidates
+                c for c in usable
                 if c["score"] >= score_threshold and c["coverage"] >= 0.5
             ]
         else:
             pool = []
-        if not pool and candidates:
-            pool = [max(candidates, key=lambda c: (c["score"], -c["start"]))]
+        if not pool and usable:
+            pool = [max(usable, key=lambda c: (c["score"], -c["start"]))]
         pool.sort(key=lambda c: (-c["score"], c["start"]))
         max_select = 5
         auto_count_info = {
@@ -736,7 +800,10 @@ def find_long_windows(
             "pool": len(pool),
         }
     else:
-        pool = sorted(candidates, key=lambda c: (-c["score"], c["start"]))
+        pool = sorted(
+            [c for c in candidates if not c.get("greeting")],
+            key=lambda c: (-c["score"], c["start"]),
+        )
         max_select = count
 
     selected: List[dict] = []
@@ -796,6 +863,7 @@ def find_long_windows(
             "length_minutes": round((end - start) / 60.0, 1),
         })
 
+    greeting_skipped = sum(1 for c in candidates if c.get("greeting"))
     stats = {
         "messages": len(msgs),
         "donations": len(donations),
@@ -808,11 +876,22 @@ def find_long_windows(
         "auto_count": bool(auto_count),
         "auto_count_info": auto_count_info,
         "moments": len(moments),
+        "greeting_skipped": greeting_skipped,
     }
+    if greeting_skipped:
+        warnings.append(
+            f"Исключено длинных окон в начале стрима с приветствиями чата: {greeting_skipped}."
+        )
     if not auto_count and len(moments) < count:
         warnings.append(f"Найдено подходящих длинных окон: {len(moments)} из {count} запрошенных.")
     if not moments:
-        warnings.append("Не удалось подобрать длинные окна по чату.")
+        if greeting_skipped:
+            warnings.append(
+                "В начале стрима чат в основном приветствует стримера — эти окна исключены. "
+                "Попробуйте другой VOD или уменьшите длину окна."
+            )
+        else:
+            warnings.append("Не удалось подобрать длинные окна по чату.")
     if progress_cb:
         try:
             progress_cb(f"Длинных окон найдено: {len(moments)}")

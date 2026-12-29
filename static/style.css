@@ -826,6 +826,7 @@ input:disabled, select:disabled { opacity: 0.55; }
 .draft-times { display: flex; gap: 8px; }
 .draft-times .field { flex: 1; }
 .draft-hint { font-size: 12px; margin: 6px 0 0; }
+.greeting-warning { color: #ffb454; font-weight: 600; }
 .draft-subtitle { font-size: 12px; color: #a9a5c7; margin: 10px 0 6px; }
 .draft-frames { margin-top: 8px; }
 .draft-transcript { margin-top: 8px; font-size: 12px; color: #c7c3e4; }

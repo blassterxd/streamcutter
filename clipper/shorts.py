@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
-from . import audio_events, editor, subtitles
+from . import audio_events, editor, stream_start, subtitles
 from .config import OUTPUT_DIR
 from .profanity import ProfanityFilter
 
@@ -170,13 +170,22 @@ def pick_short_windows(
                     score -= max(0.0, duration - 32.0) * 0.06 * max(0.0, w_length - 1.0)
                     # Если слов мало относительно длины — штраф.
                     score *= min(1.15, max(0.55, len(words_in) / max(1.0, duration * 0.45)))
+                    # Не делаем Shorts из приветствия/старта стрима.
+                    win_dicts = [
+                        {"word": it[2], "start": it[0], "end": it[1]} for it in words_in
+                    ]
+                    is_greeting, _ = stream_start.is_greeting_window(first, last, dur, words=win_dicts)
+                    if is_greeting:
+                        score -= 10000.0
                     candidates.append((score, first, last))
             if t + float(win) >= dur:
                 break
             t += step
     candidates.sort(key=lambda x: -x[0])
     selected: List[Tuple[float, float]] = []
-    for _, s, e in candidates:
+    for score, s, e in candidates:
+        if score <= -9000.0:
+            continue
         if all(e <= a - 4.0 or s >= b + 4.0 for a, b in selected):
             selected.append((round(s, 2), round(e, 2)))
         if len(selected) >= count:

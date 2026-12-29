@@ -1591,6 +1591,12 @@
       card.appendChild(frameBox);
     }
 
+    if (d.greeting_warning) {
+      const warn = document.createElement("p");
+      warn.className = "draft-hint greeting-warning";
+      warn.textContent = "Внимание: фрагмент похож на приветствие в начале стрима — проверьте, есть ли в нём содержание.";
+      card.appendChild(warn);
+    }
     if (d.transcript_excerpt) {
       const det = document.createElement("details");
       det.className = "draft-transcript";
