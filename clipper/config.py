@@ -57,13 +57,15 @@ DEFAULTS = {
     "encoder": "auto",            # auto | gpu (AMF/NVENC/QSV) | cpu (libx264)
     # Автосубтитры
     "subtitles_enabled": True,
-    "subtitles_style": "calm",    # calm | bold | highlight
+    "subtitles_style": "calm",    # calm | bold | highlight | pop
+    "shorts_subtitles_style": "pop",  # pop | calm | bold | highlight
     "make_shorts": True,
     "shorts_auto_crop": True,     # авто-кадрирование 9:16 по лицу/активному окну
     "subtitles_font": "Segoe UI",
     "chapters_ai": True,          # осмысленные названия глав (LLM/ключевые слова)
     "long_cleanup": True,         # резать рекламу, длинные паузы и «воду» внутри длинных
     "long_zoom": True,            # лёгкий акцентный зум на реакциях в длинных
+    "reaction_zoom": False,       # экспериментальный авто-зум на реакциях (Shorts и клипы)
     "vod_cache_limit_gb": 5.0,    # авто-лимит кэша скачанных фрагментов VOD (0 = без лимита)
     "export_keep_days": 14.0,     # старые папки output/export удаляются при очистке
     "cover_avoid_alerts": True,   # обходить чужие донат-алерты на обложках
@@ -162,12 +164,17 @@ def normalize_settings(raw: dict) -> dict:
     s["stt_device"] = _as_choice(s["stt_device"], DEFAULTS["stt_device"], ("auto", "gpu", "cpu"))
     s["encoder"] = _as_choice(s["encoder"], DEFAULTS["encoder"], ("auto", "gpu", "cpu"))
     s["subtitles_enabled"] = _as_bool(s["subtitles_enabled"], DEFAULTS["subtitles_enabled"])
-    s["subtitles_style"] = _as_choice(s.get("subtitles_style"), DEFAULTS["subtitles_style"], ("calm", "bold", "highlight"))
+    s["subtitles_style"] = _as_choice(s.get("subtitles_style"), DEFAULTS["subtitles_style"], ("calm", "bold", "highlight", "pop"))
+    s["shorts_subtitles_style"] = _as_choice(
+        s.get("shorts_subtitles_style"), DEFAULTS["shorts_subtitles_style"],
+        ("pop", "calm", "bold", "highlight"),
+    )
     s["make_shorts"] = _as_bool(s.get("make_shorts", DEFAULTS["make_shorts"]), DEFAULTS["make_shorts"])
     s["shorts_auto_crop"] = _as_bool(s.get("shorts_auto_crop", DEFAULTS["shorts_auto_crop"]), DEFAULTS["shorts_auto_crop"])
     s["chapters_ai"] = _as_bool(s.get("chapters_ai", DEFAULTS["chapters_ai"]), DEFAULTS["chapters_ai"])
     s["long_cleanup"] = _as_bool(s.get("long_cleanup", DEFAULTS["long_cleanup"]), DEFAULTS["long_cleanup"])
     s["long_zoom"] = _as_bool(s.get("long_zoom", DEFAULTS["long_zoom"]), DEFAULTS["long_zoom"])
+    s["reaction_zoom"] = _as_bool(s.get("reaction_zoom", DEFAULTS["reaction_zoom"]), DEFAULTS["reaction_zoom"])
     s["vod_cache_limit_gb"] = _as_float(
         s.get("vod_cache_limit_gb", DEFAULTS["vod_cache_limit_gb"]),
         DEFAULTS["vod_cache_limit_gb"], 0.0, 200.0,

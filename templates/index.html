@@ -521,7 +521,7 @@
 
         <div class="card settings-card">
           <h2>Автосубтитры</h2>
-          <p class="muted small">Спокойный стиль: тёплый светлый текст, мягкая тень, плавное появление — без капса, прыжков и ярких цветов. Слова синхронизированы с речью; мат маскируется, если включена цензура.</p>
+          <p class="muted small">Слова синхронизированы с речью; мат маскируется, если включена цензура. Стиль Pop показывает 1–3 слова с выездом и попом активного слова — как в популярных Shorts.</p>
           <label class="switch-field">
             <input type="checkbox" data-setting="subtitles_enabled">
             <span class="switch" aria-hidden="true"></span>
@@ -543,7 +543,19 @@
               <select data-setting="subtitles_style">
                 <option value="calm">Спокойный — тёплый текст (по умолчанию)</option>
                 <option value="bold">Крупный — жирный капс</option>
-                <option value="highlight">Подсветка слова — как в Shorts</option>
+                <option value="highlight">Подсветка слова с попом</option>
+                <option value="pop">Pop — анимированные слова (Shorts)</option>
+              </select>
+            </label>
+          </div>
+          <div class="two-col">
+            <label class="field">
+              <span>Стиль субтитров в Shorts</span>
+              <select data-setting="shorts_subtitles_style">
+                <option value="pop">Pop — выезд и поп слов (по умолчанию)</option>
+                <option value="calm">Спокойный</option>
+                <option value="bold">Крупный</option>
+                <option value="highlight">Подсветка слова</option>
               </select>
             </label>
           </div>
@@ -552,6 +564,12 @@
             <span class="switch" aria-hidden="true"></span>
             <span class="switch-label">Shorts: авто-кадрирование 9:16 по лицу</span>
           </label>
+          <label class="switch-field">
+            <input type="checkbox" data-setting="reaction_zoom">
+            <span class="switch" aria-hidden="true"></span>
+            <span class="switch-label">Авто-зум на реакциях в Shorts и клипах (экспериментально)</span>
+          </label>
+          <p class="muted small">Акцентный зум на громких реакциях. По умолчанию выключен: включайте, если хотите проверить эффект на своих роликах.</p>
         </div>
 
         <div class="card settings-card">

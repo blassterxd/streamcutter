@@ -162,3 +162,40 @@ def score_window(peaks: Sequence[dict], start: float, end: float) -> float:
         if b >= start and a <= end:
             best = max(best, float(pk.get("score") or 0.0))
     return best
+
+
+def zoom_times_from_peaks(
+    peaks: Sequence[dict],
+    duration: float,
+    limit: int = 3,
+    min_score: float = 0.30,
+    min_gap: float = 1.8,
+) -> List[float]:
+    """Выбирает таймкоды 1–3 самых сильных реакций для акцентного зума."""
+    dur = max(0.0, float(duration or 0.0))
+    if dur <= 0.2 or not peaks:
+        return []
+    candidates = []
+    for pk in peaks:
+        try:
+            score = float(pk.get("score") or 0.0)
+            t = pk.get("time")
+            if t is None:
+                a = float(pk.get("start", 0.0) or 0.0)
+                b = float(pk.get("end", a) or a)
+                t = (a + b) / 2.0
+            t = float(t)
+            length = max(0.0, float(pk.get("end", t) or t) - float(pk.get("start", t) or t))
+        except (TypeError, ValueError):
+            continue
+        if score < min_score or not (0.0 <= t <= dur):
+            continue
+        candidates.append((score, length, t))
+    candidates.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    selected: List[float] = []
+    for _, _, t in candidates:
+        if all(abs(t - old) >= min_gap for old in selected):
+            selected.append(round(t, 3))
+        if len(selected) >= max(1, int(limit or 1)):
+            break
+    return sorted(selected)

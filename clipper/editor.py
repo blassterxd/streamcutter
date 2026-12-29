@@ -602,6 +602,31 @@ def detect_face_focus_x(video_path, at_secs: Sequence[float] = (0.2, 1.0, 2.0)) 
         return None
 
 
+def build_zoom_windows(
+    zoom_times: Sequence[float],
+    duration: float,
+    before: float = 0.7,
+    after: float = 1.4,
+) -> List[Tuple[float, float]]:
+    """Окна акцентного зума вокруг таймкодов реакций (в финальном таймлайне)."""
+    dur = max(0.0, float(duration or 0.0))
+    windows: List[Tuple[float, float]] = []
+    if dur <= 0.2:
+        return windows
+    for zt in sorted(float(x) for x in (zoom_times or []) if x is not None):
+        a, b = zt - float(before), zt + float(after)
+        if b <= 0 or a >= dur:
+            continue
+        a, b = max(0.0, a), min(dur, b)
+        if b - a < 0.15:
+            continue
+        if windows and a <= windows[-1][1] + 0.2:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], b))
+        else:
+            windows.append((a, b))
+    return windows
+
+
 def render_keep_ranges(
     input_path,
     keep_ranges: Sequence[Tuple[float, float]],
@@ -615,6 +640,7 @@ def render_keep_ranges(
     crop_x: Optional[float] = None,
     zoom_times: Optional[Sequence[float]] = None,
     crop_keyframes: Optional[Sequence[Tuple[float, float]]] = None,
+    zoom_vertical: bool = False,
 ) -> None:
     """Вырезает keep_ranges, склеивает их и применяет нужный формат.
 
@@ -645,7 +671,8 @@ def render_keep_ranges(
     # HEVC/AV1 из Twitch-клипов перекодируем, чтобы клипы точно открывались.
     need_codec = vcodec not in ("h264", "")
     need_subs = bool(subs_path and Path(subs_path).is_file())
-    need_format = vertical or need_scale or need_codec or need_subs
+    need_zoom = bool(zoom_times) and (not vertical or bool(zoom_vertical))
+    need_format = vertical or need_scale or need_codec or need_subs or need_zoom
 
     if full and not need_format:
         if input_path.resolve() != output_path.resolve():
@@ -714,17 +741,9 @@ def render_keep_ranges(
             graph_parts.append("[vc]format=yuv420p[vfmt]")
 
     video_label = "[vfmt]"
-    if not vertical and zoom_times:
-        windows: List[Tuple[float, float]] = []
-        for zt in sorted(float(x) for x in zoom_times if x is not None):
-            a, b = zt - 0.7, zt + 1.4
-            if b <= 0 or a >= duration:
-                continue
-            a, b = max(0.0, a), min(duration, b)
-            if windows and a <= windows[-1][1] + 0.2:
-                windows[-1] = (windows[-1][0], max(windows[-1][1], b))
-            else:
-                windows.append((a, b))
+    if zoom_times and (not vertical or zoom_vertical):
+        output_duration = sum(e - s for s, e in keep)
+        windows = build_zoom_windows(zoom_times, output_duration)
         if windows:
             enable = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in windows)
             graph_parts.append(f"{video_label}split=2[zbase][zsrc]")

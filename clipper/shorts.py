@@ -245,7 +245,10 @@ def generate_shorts(
         return []
     shorts: List[dict] = []
     font = str(settings.get("subtitles_font") or "Segoe UI")
-    sub_style = str(settings.get("subtitles_style") or "calm").lower()
+    sub_style = str(settings.get("shorts_subtitles_style") or "pop").lower()
+    if sub_style not in ("pop", "calm", "bold", "highlight"):
+        sub_style = "pop"
+    reaction_zoom = bool(settings.get("reaction_zoom", False))
     vmode = str(settings.get("vertical_mode") or "blur")
     auto_crop = bool(settings.get("shorts_auto_crop", True))
     encoder = str(settings.get("encoder") or "auto")
@@ -297,11 +300,38 @@ def generate_shorts(
                 except Exception as exc:  # noqa: BLE001
                     emit(f"Shorts: субтитры не созданы ({exc})", "debug")
                     subs_path = None
+            short_zoom_times = None
+            if reaction_zoom and energy_peaks:
+                local_peaks = []
+                for pk in energy_peaks:
+                    try:
+                        ps = float(pk.get("start", 0.0) or 0.0)
+                        pe = max(ps, float(pk.get("end", ps) or ps))
+                        pt = float(pk.get("time", (ps + pe) / 2.0) or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if pe < float(s) or ps > float(e):
+                        continue
+                    lo, hi = max(ps, float(s)), min(pe, float(e))
+                    if hi <= lo:
+                        continue
+                    local_peaks.append({
+                        "start": round(lo - float(s), 3),
+                        "end": round(hi - float(s), 3),
+                        "time": round(max(0.0, min(float(e) - float(s), pt - float(s))), 3),
+                        "score": pk.get("score"),
+                    })
+                short_zoom_times = audio_events.zoom_times_from_peaks(
+                    local_peaks, max(0.1, float(e) - float(s)), limit=2,
+                ) or None
+                if short_zoom_times:
+                    emit(f"Shorts {idx}: авто-зум на реакциях — {len(short_zoom_times)}")
             editor.render_keep_ranges(
                 video_path, [(float(s), float(e))], short_path,
                 fmt="vertical", vertical_mode=use_mode, max_height=max_height,
                 encoder=encoder, subs_path=subs_path, log=log, crop_x=focus_x,
-                crop_keyframes=crop_keyframes,
+                crop_keyframes=crop_keyframes, zoom_times=short_zoom_times,
+                zoom_vertical=True,
             )
             thumb = short_path.with_suffix(".jpg")
             try:

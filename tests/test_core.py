@@ -836,6 +836,19 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(normalize_settings({"censor_mode": "beep"})["censor_mode"], "beep")
         self.assertEqual(normalize_settings({"long_count": 3})["long_count"], 3)
         self.assertEqual(normalize_settings({"long_count": "100"})["long_count"], 12)
+        # новые стили субтитров и экспериментальный авто-зум
+        self.assertEqual(default["shorts_subtitles_style"], "pop")
+        self.assertFalse(default["reaction_zoom"])
+        self.assertEqual(
+            normalize_settings({"subtitles_style": "pop", "shorts_subtitles_style": "calm"})["subtitles_style"],
+            "pop",
+        )
+        self.assertEqual(
+            normalize_settings({"shorts_subtitles_style": "calm"})["shorts_subtitles_style"],
+            "calm",
+        )
+        self.assertTrue(normalize_settings({"reaction_zoom": "true"})["reaction_zoom"])
+        self.assertEqual(normalize_settings({"shorts_subtitles_style": "bad"})["shorts_subtitles_style"], "pop")
 
 
 class VodSelectionTests(unittest.TestCase):
@@ -1558,8 +1571,52 @@ class SubtitlesStylesTests(unittest.TestCase):
         self.assertIn("ПРИВЕТ МИР", bold)
         hl = subtitles.build_ass(cues, width=1080, height=1920, vertical=True, style="highlight")
         self.assertIn("Style: Highlight", hl)
-        self.assertIn("{\\c&H0066D1FF&}ПРИВЕТ", hl)
+        self.assertIn("{\\c&H0066D1FF&\\fscx112\\fscy112", hl)
+        self.assertIn("ПРИВЕТ", hl)
         self.assertEqual(hl.count("Dialogue:"), 2)
+
+    def test_pop_style_animated_and_reveals_words(self):
+        from clipper import subtitles
+
+        cues = [{
+            "start": 0.0, "end": 1.6, "text": "привет мир снова",
+            "words": [
+                {"start": 0.0, "end": 0.4, "text": "привет"},
+                {"start": 0.5, "end": 0.9, "text": "мир"},
+                {"start": 1.0, "end": 1.4, "text": "снова"},
+            ],
+        }]
+        pop = subtitles.build_ass(cues, width=1080, height=1920, vertical=True, style="pop")
+        self.assertIn("Style: Pop", pop)
+        self.assertIn("\\move(", pop)
+        self.assertIn("\\fscx86\\fscy86\\t(0,130,\\fscx107\\fscy107)", pop)
+        self.assertIn("\\c&H0000D7FF&\\fscx112\\fscy112", pop)
+        lines = [line for line in pop.splitlines() if line.startswith("Dialogue:")]
+        self.assertEqual(len(lines), 3)
+        self.assertIn("ПРИВЕТ", lines[0])
+        self.assertNotIn("МИР", lines[0])
+        self.assertIn("ПРИВЕТ", lines[1])
+        self.assertIn("МИР", lines[1])
+        self.assertNotIn("СНОВА", lines[1])
+        self.assertIn("СНОВА", lines[2])
+
+    def test_pop_style_groups_short_phrases(self):
+        from clipper import subtitles
+
+        with tempfile.TemporaryDirectory() as tmp:
+            words = [
+                {"start": i * 0.4, "end": i * 0.4 + 0.3, "word": f"слово{i}"}
+                for i in range(10)
+            ]
+            info = subtitles.write_subtitle_file(
+                Path(tmp) / "pop.ass", words, [(0.0, 5.0)],
+                width=1080, height=1920, vertical=True, style="pop",
+            )
+            self.assertIsNotNone(info)
+            text = (Path(tmp) / "pop.ass").read_text(encoding="utf-8")
+            self.assertIn("Style: Pop", text)
+            # Pop режет фразы максимум по 3 слова, поэтому реплик минимум 4.
+            self.assertGreaterEqual(info["cues"], 4)
 
 
 class PerformanceTests(unittest.TestCase):
@@ -2488,6 +2545,44 @@ class FeedbackTests(unittest.TestCase):
                     js_resp.close()
                 self.assertIn("buildRatingControls", js)
                 self.assertIn("rating-reason", js)
+
+
+class ReactionZoomTests(unittest.TestCase):
+    def test_zoom_times_from_peaks_limits_and_filters(self):
+        from clipper import audio_events
+
+        peaks = [
+            {"start": 1.0, "end": 2.0, "time": 1.5, "score": 0.9},
+            {"start": 2.5, "end": 3.0, "time": 2.75, "score": 0.5},
+            {"start": 10.0, "end": 11.0, "time": 10.5, "score": 0.7},
+            {"start": 20.0, "end": 21.0, "time": 20.5, "score": 0.1},
+        ]
+        result = audio_events.zoom_times_from_peaks(peaks, 30.0, limit=3)
+        self.assertEqual(result, [1.5, 10.5])
+
+    def test_build_zoom_windows_merges_and_clamps(self):
+        from clipper import editor
+
+        windows = editor.build_zoom_windows([0.2, 1.5, 10.0], 12.0)
+        self.assertEqual(len(windows), 2)
+        self.assertAlmostEqual(windows[0][0], 0.0, delta=0.01)
+        self.assertAlmostEqual(windows[0][1], 2.9, delta=0.01)
+        self.assertAlmostEqual(windows[1][0], 9.3, delta=0.01)
+        self.assertAlmostEqual(windows[1][1], 11.4, delta=0.01)
+        self.assertEqual(editor.build_zoom_windows([], 12.0), [])
+
+    def test_vertical_zoom_can_be_enabled_by_option(self):
+        root = Path(__file__).resolve().parents[1]
+        editor_src = (root / "clipper" / "editor.py").read_text(encoding="utf-8")
+        self.assertIn("zoom_vertical", editor_src)
+        self.assertIn("not vertical or zoom_vertical", editor_src)
+        shorts_src = (root / "clipper" / "shorts.py").read_text(encoding="utf-8")
+        self.assertIn("reaction_zoom", shorts_src)
+        pipe_src = (root / "clipper" / "pipeline.py").read_text(encoding="utf-8")
+        self.assertIn("zoom_vertical=zoom_vertical", pipe_src)
+        tpl = (root / "templates" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('data-setting="reaction_zoom"', tpl)
+        self.assertIn('data-setting="shorts_subtitles_style"', tpl)
 
 
 class StreamStartFilterTests(unittest.TestCase):

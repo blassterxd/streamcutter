@@ -781,8 +781,9 @@ def process_media(
         settings=settings if settings.get("chapters_ai", True) else None,
         log=log,
     ) if ctx.get("long_mode") else []
+    reaction_zoom = bool(settings.get("reaction_zoom", False))
     energy_peaks = []
-    if ctx.get("long_mode") and mapped_words:
+    if (ctx.get("long_mode") and mapped_words) or reaction_zoom:
         try:
             energy_peaks = audio_events.analyze_audio_energy(raw_path, keep=keep, log=log)
             if energy_peaks:
@@ -792,15 +793,34 @@ def process_media(
     highlights = long_edits.find_highlights(
         mapped_words, total_dur, energy_peaks=energy_peaks,
     ) if ctx.get("long_mode") else []
+    zoom_times: Optional[List[float]] = None
+    zoom_vertical = False
+    if reaction_zoom:
+        zoom_times = audio_events.zoom_times_from_peaks(energy_peaks, total_dur, limit=3) or None
+        if not zoom_times and highlights:
+            zoom_times = [
+                float(h["time"]) for h in highlights[:3]
+                if h.get("time") is not None and 0.0 <= float(h["time"]) <= total_dur
+            ] or None
+        zoom_vertical = True
+        if zoom_times:
+            log(f"Авто-зум на реакциях: {len(zoom_times)} момент(ов)")
+    elif long_mode and settings.get("long_zoom", True) and highlights:
+        zoom_times = [h["time"] for h in highlights]
+        if zoom_times:
+            log(f"Лёгкий зум на реакциях: {len(zoom_times)} момент(ов)")
 
     # --- автосубтитры (ASS, спокойный стиль) ---
     fmt_val = str(settings.get("format") or "source").lower()
     subs_info = None
     subs_path = None
     sub_style = str(settings.get("subtitles_style") or "calm").lower()
-    if sub_style not in ("calm", "bold", "highlight"):
+    if sub_style not in ("calm", "bold", "highlight", "pop"):
         sub_style = "calm"
-    style_ru = {"calm": "спокойный", "bold": "крупный", "highlight": "подсветка слова"}.get(sub_style, sub_style)
+    style_ru = {
+        "calm": "спокойный", "bold": "крупный",
+        "highlight": "подсветка слова", "pop": "анимированные слова (Shorts)",
+    }.get(sub_style, sub_style)
     if subtitles_enabled:
         if words:
             try:
@@ -934,10 +954,8 @@ def process_media(
         encoder=str(settings.get("encoder") or "auto"),
         subs_path=(subs_info["path"] if subs_info else None),
         log=log,
-        zoom_times=(
-            [h["time"] for h in highlights]
-            if (long_mode and settings.get("long_zoom", True) and highlights) else None
-        ),
+        zoom_times=zoom_times,
+        zoom_vertical=zoom_vertical,
     )
     final_path = _record_path(out_dir, index, title)
 

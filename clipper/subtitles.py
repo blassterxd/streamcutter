@@ -157,11 +157,11 @@ def build_ass(
     vertical: bool = False,
     style: str = "calm",
 ) -> str:
-    """ASS-файл субтитров: стили calm (спокойный), bold (крупные) и highlight (подсветка слова)."""
+    """ASS-файл субтитров: calm, bold, highlight и pop (короткие анимированные фразы для Shorts)."""
     width = int(width or (1080 if vertical else 1920))
     height = int(height or (1920 if vertical else 1080))
     style = str(style or "calm").lower()
-    if style not in ("calm", "bold", "highlight"):
+    if style not in ("calm", "bold", "highlight", "pop"):
         style = "calm"
     if vertical:
         fontsize = max(34, int(round(width * 0.052)))        # 1080 → 56
@@ -178,7 +178,7 @@ def build_ass(
         shadow = round(max(1.0, fontsize * 0.028), 1)        # ≈1.5
         max_line = 52
 
-    if style in ("bold", "highlight"):
+    if style in ("bold", "highlight", "pop"):
         if vertical:
             fontsize = max(54, int(round(width * 0.074)))    # 1080 → 80
             margin_v = int(round(height * 0.195))
@@ -194,13 +194,29 @@ def build_ass(
             shadow = 2.0
             max_line = 38
 
+    if style == "pop":
+        if vertical:
+            fontsize = max(60, int(round(width * 0.087)))    # 1080 → 94
+            margin_v = int(round(height * 0.18))
+            margin_lr = int(round(width * 0.04))
+            outline = round(max(5.5, fontsize * 0.095), 1)
+            shadow = 2.0
+            max_line = 16
+        else:
+            fontsize = max(46, int(round(height * 0.068)))   # 1080 → 73
+            margin_v = int(round(height * 0.085))
+            margin_lr = max(36, int(round(width * 0.05)))
+            outline = round(max(4.5, fontsize * 0.08), 1)
+            shadow = 2.0
+            max_line = 26
+
     # Цвета ASS: &HAABBGGRR (alpha 00 — непрозрачно, FF — прозрачно)
-    if style in ("bold", "highlight"):
+    if style in ("bold", "highlight", "pop"):
         primary = "&H00FFFFFF"
         outline_col = "&H00000000"
         back_col = "&H80000000"
         bold_flag = 1
-        style_name = "Highlight" if style == "highlight" else "Bold"
+        style_name = {"highlight": "Highlight", "pop": "Pop"}.get(style, "Bold")
         spacing = 1.0
     else:
         primary = "&H00E4EDF1"        # тёплый молочно-белый (#F1EDE4)
@@ -234,6 +250,44 @@ def build_ass(
     lines: List[str] = []
     for cue in cues or []:
         raw_text = cue.get("text") or ""
+        if style == "pop":
+            cue_words = list(cue.get("words") or [])
+            if not cue_words:
+                continue
+            display_words = [str(w.get("text") or "").upper() for w in cue_words]
+            cue_start = float(cue.get("start", 0.0))
+            cue_end = float(cue.get("end", cue_start))
+            cx = width // 2
+            base_y = height - margin_v
+            slide = max(18, int(round(fontsize * 0.28)))
+            for wi, w in enumerate(cue_words):
+                start = max(cue_start, float(w.get("start", cue_start)))
+                if wi + 1 < len(cue_words):
+                    end = max(start + 0.08, float(cue_words[wi + 1].get("start", start)))
+                else:
+                    end = max(start + 0.15, cue_end)
+                visible = []
+                for ti in range(wi + 1):
+                    safe = display_words[ti].replace("{", "(").replace("}", ")")
+                    if ti == wi:
+                        visible.append(
+                            "{\\c&H0000D7FF&\\fscx112\\fscy112"
+                            "\\t(0,110,\\fscx100\\fscy100)}" + safe
+                            + "{\\c&H00FFFFFF&\\fscx100\\fscy100}"
+                        )
+                    else:
+                        visible.append(safe)
+                prefix = ""
+                if wi == 0:
+                    prefix = (
+                        f"{{\\an2\\move({cx},{base_y + slide},{cx},{base_y},0,130)"
+                        f"\\fscx86\\fscy86\\t(0,130,\\fscx107\\fscy107)"
+                        f"\\t(130,230,\\fscx100\\fscy100)}}"
+                    )
+                lines.append(
+                    f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style_name},,0,0,0,,{prefix}{' '.join(visible)}\n"
+                )
+            continue
         if style == "highlight":
             cue_words = list(cue.get("words") or [])
             if not cue_words:
@@ -249,7 +303,11 @@ def build_ass(
                 for ti, tok in enumerate(display_words):
                     safe = tok.replace("{", "(").replace("}", ")")
                     if ti == wi:
-                        tokens.append("{\\c&H0066D1FF&}" + safe + "{\\c&H00FFFFFF&}")
+                        tokens.append(
+                            "{\\c&H0066D1FF&\\fscx112\\fscy112"
+                            "\\t(0,110,\\fscx100\\fscy100)}" + safe
+                            + "{\\c&H00FFFFFF&\\fscx100\\fscy100}"
+                        )
                     else:
                         tokens.append(safe)
                 lines.append(
@@ -293,12 +351,23 @@ def write_subtitle_file(
     if not prepared:
         return None
     style_name = str(style or "calm").lower()
-    bold_style = style_name in ("bold", "highlight")
+    bold_style = style_name in ("bold", "highlight", "pop")
     if vertical:
         max_line = 22 if bold_style else 30
     else:
         max_line = 38 if bold_style else 52
-    cues = build_cues(prepared, max_line_chars=max_line, max_words=6 if bold_style else 8)
+    if style_name == "pop":
+        max_line = 16 if vertical else 26
+        cues = build_cues(
+            prepared,
+            max_line_chars=max_line,
+            max_words=3 if vertical else 4,
+            max_dur=2.8,
+            gap_break=0.7,
+            hold=0.20,
+        )
+    else:
+        cues = build_cues(prepared, max_line_chars=max_line, max_words=6 if bold_style else 8)
     if not cues:
         return None
     content = build_ass(cues, width=width, height=height, font=font, vertical=vertical, style=style_name)
