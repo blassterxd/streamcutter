@@ -129,6 +129,13 @@
           </select>
         </label>
       </div>
+      <div class="mode-fields hidden" data-for="vod">
+        <div class="candidate-tools">
+          <button type="button" class="btn btn-sm" id="run-candidates-btn">Показать лучшие моменты</button>
+          <span class="muted small" id="run-candidates-hint">Сначала покажу кандидатов с оценкой и причинами — можно выбрать один момент вручную.</span>
+        </div>
+        <div class="candidates-panel hidden" id="run-candidates-panel"></div>
+      </div>
       <div class="mode-fields hidden" data-for="long local">
         <label class="field">
           <span>Длина ролика</span>
@@ -581,6 +588,16 @@
           <p class="muted small">Акцентный зум на громких реакциях. По умолчанию выключен: включайте, если хотите проверить эффект на своих роликах.</p>
         </div>
 
+        <div class="card settings-card settings-wide">
+          <h2>Тематические обложки</h2>
+          <p class="muted small">Приложение может добавлять на обложку тематическую фоновую картинку из интернета: только CC0 / Public Domain (Openverse), с локальным кэшем и кредитами в <code>data\cover_themes\credits.json</code>. Если сети нет или картинка не найдена — обложка собирается как обычно.</p>
+          <label class="switch-field">
+            <input type="checkbox" data-setting="cover_theme_images">
+            <span class="switch" aria-hidden="true"></span>
+            <span class="switch-label">Тематические фоны обложек из интернета (безопасные лицензии)</span>
+          </label>
+        </div>
+
         <div class="card settings-card">
           <h2>Автомонтаж</h2>
           <p class="muted small">Паузы вырезаются по словам транскрипта: скучные участки без речи склеиваются, клип становится плотнее. В режиме «вырезать» донат удаляется вместе с чтением и ответом стримера по смыслу (до ~75 с).</p>
@@ -651,6 +668,18 @@
             <span>Лимит кэша скачанных VOD, ГБ <em class="muted">(0 — без лимита; старые фрагменты удаляются автоматически)</em></span>
             <input type="number" data-setting="vod_cache_limit_gb" data-type="number" min="0" max="200" step="0.5">
           </label>
+        </div>
+
+        <div class="card settings-card settings-wide">
+          <h2>Отслеживание каналов</h2>
+          <p class="muted small">Добавьте каналы — приложение сохранит список и при проверке покажет новые VOD, которые появились после прошлой проверки.</p>
+          <div class="vod-row">
+            <input type="text" id="watch-channel" placeholder="логин канала, например stintik" spellcheck="false">
+            <button type="button" class="btn btn-sm" id="watch-add-btn">Добавить канал</button>
+            <button type="button" class="btn btn-sm" id="watch-check-btn">Проверить новые VOD</button>
+          </div>
+          <div class="watch-list" id="watch-list"></div>
+          <div class="muted small" id="watch-status"></div>
         </div>
 
         <div class="card settings-card settings-wide">

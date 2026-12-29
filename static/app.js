@@ -23,6 +23,9 @@
     localUploading: false,
     localUploadSeq: 0,
     drafts: [],
+    candidates: [],
+    selectedWindow: null,
+    watch: [],
   };
 
   // ------------------------------------------------------------------
@@ -127,6 +130,12 @@
   // Режим нарезки
   // ------------------------------------------------------------------
   function updateModeFields() {
+    if (state.mode !== "vod") {
+      state.selectedWindow = null;
+      state.candidates = [];
+      const panel = $("#run-candidates-panel");
+      if (panel) { panel.classList.add("hidden"); panel.innerHTML = ""; }
+    }
     $$(".mode-fields").forEach((el) => {
       const modes = (el.dataset.for || "").split(/\s+/);
       el.classList.toggle("hidden", !modes.includes(state.mode));
@@ -243,6 +252,191 @@
     }
   }
 
+  function resetCandidates() {
+    state.candidates = [];
+    state.selectedWindow = null;
+    const panel = $("#run-candidates-panel");
+    if (panel) { panel.classList.add("hidden"); panel.innerHTML = ""; }
+    const hint = $("#run-candidates-hint");
+    if (hint) hint.textContent = "Сначала покажу кандидатов с оценкой и причинами — можно выбрать один момент вручную.";
+  }
+
+  function renderCandidates(data) {
+    const panel = $("#run-candidates-panel");
+    const hint = $("#run-candidates-hint");
+    if (!panel) return;
+    panel.innerHTML = "";
+    const items = Array.isArray(data.candidates) ? data.candidates : [];
+    if (!items.length) {
+      panel.classList.remove("hidden");
+      const empty = document.createElement("div");
+      empty.className = "draft-hint muted";
+      empty.textContent = "Подходящих моментов по чату не найдено — попробуйте другой VOD или глубину анализа.";
+      panel.appendChild(empty);
+      return;
+    }
+    panel.classList.remove("hidden");
+    if (hint) hint.textContent = `Найдено кандидатов: ${items.length}. Нажмите «Выбрать», чтобы сделать только этот момент.`;
+    items.forEach((cand) => {
+      const card = document.createElement("div");
+      card.className = "candidate-card";
+      const main = document.createElement("div");
+      main.className = "candidate-main";
+      const time = document.createElement("div");
+      time.className = "candidate-time";
+      const score = cand.score !== null && cand.score !== undefined ? ` · счёт ${Math.round(Number(cand.score))}` : "";
+      time.textContent = `${fmtTsInput(cand.start)}–${fmtTsInput(cand.end)} · ${fmtDur(cand.duration)}${score}`;
+      const reasons = document.createElement("div");
+      reasons.className = "candidate-reasons";
+      reasons.textContent = (cand.reasons || []).join(" • ") || "Момент выбран по активности чата";
+      if (cand.top_phrase) reasons.textContent += ` · «${cand.top_phrase}»`;
+      main.append(time, reasons);
+      const actions = document.createElement("div");
+      actions.className = "candidate-actions";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm";
+      btn.textContent = state.selectedWindow && state.selectedWindow.index === cand.index ? "Выбран" : "Выбрать";
+      btn.addEventListener("click", () => {
+        const same = state.selectedWindow && state.selectedWindow.index === cand.index;
+        state.selectedWindow = same ? null : { start: cand.start, end: cand.end, index: cand.index };
+        $$(".candidate-card", panel).forEach((el) => el.classList.remove("selected"));
+        $$(".candidate-actions .btn", panel).forEach((b) => { b.textContent = "Выбрать"; });
+        if (!same) {
+          card.classList.add("selected");
+          btn.textContent = "Выбран";
+          if (hint) hint.textContent = `Выбран момент ${fmtTsInput(cand.start)}–${fmtTsInput(cand.end)}. Запуск сделает только его.`;
+        } else if (hint) {
+          hint.textContent = `Кандидатов: ${items.length}. Выбор снят — приложение подберёт моменты автоматически.`;
+        }
+      });
+      actions.appendChild(btn);
+      card.append(main, actions);
+      panel.appendChild(card);
+    });
+  }
+
+  function renderWatch() {
+    const box = $("#watch-list");
+    if (!box) return;
+    box.innerHTML = "";
+    (state.watch || []).forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "watch-item";
+      const info = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = item.channel || "";
+      const meta = document.createElement("div");
+      meta.className = "muted small";
+      meta.textContent = item.last_checked ? `Проверен: ${item.last_checked}` : "Ещё не проверялся";
+      info.append(title, meta);
+      const news = (item.new_vods || []);
+      if (news.length) {
+        const newBox = document.createElement("div");
+        newBox.className = "muted small";
+        news.slice(0, 3).forEach((v) => {
+          const link = document.createElement("a");
+          link.href = v.url || "#";
+          link.target = "_blank";
+          link.rel = "noopener";
+          link.textContent = v.title || ("VOD " + v.id);
+          const badge = document.createElement("span");
+          badge.className = "new-badge";
+          badge.textContent = "новый";
+          const line = document.createElement("div");
+          line.append(badge, document.createTextNode(" "), link);
+          newBox.appendChild(line);
+        });
+        info.appendChild(newBox);
+      } else if (item.last_error) {
+        const err = document.createElement("div");
+        err.className = "muted small";
+        err.textContent = "Ошибка: " + item.last_error;
+        info.appendChild(err);
+      }
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn btn-sm btn-ghost";
+      del.textContent = "Убрать";
+      del.addEventListener("click", async () => {
+        try {
+          const resp = await api(`/api/watch/${encodeURIComponent(item.channel)}`, { method: "DELETE" });
+          state.watch = resp.channels || [];
+          renderWatch();
+        } catch (e) { toast(e.message, "err"); }
+      });
+      row.append(info, del);
+      box.appendChild(row);
+    });
+  }
+
+  async function loadWatch() {
+    try {
+      const data = await api("/api/watch");
+      state.watch = data.channels || [];
+      renderWatch();
+    } catch (e) { /* не критично */ }
+  }
+
+  async function addWatchChannel() {
+    const input = $("#watch-channel");
+    const value = input ? input.value.trim() : "";
+    if (!value) { toast("Введите логин канала Twitch", "warn"); return; }
+    try {
+      const resp = await postJson("/api/watch", { channel: value });
+      state.watch = resp.channels || [];
+      if (input) input.value = "";
+      renderWatch();
+      toast("Канал добавлен в отслеживание", "ok");
+    } catch (e) { toast(e.message, "err"); }
+  }
+
+  async function checkWatchChannels() {
+    const btn = $("#watch-check-btn");
+    const status = $("#watch-status");
+    if (btn) { btn.disabled = true; btn.textContent = "Проверяю…"; }
+    if (status) status.textContent = "Проверяю последние VOD…";
+    try {
+      const resp = await postJson("/api/watch/check", {});
+      state.watch = resp.channels || [];
+      renderWatch();
+      const fresh = state.watch.reduce((sum, x) => sum + ((x.new_vods || []).length), 0);
+      if (status) status.textContent = `Проверено каналов: ${state.watch.length}, новых VOD: ${fresh}`;
+      toast(fresh ? `Найдено новых VOD: ${fresh}` : "Новых VOD нет", fresh ? "ok" : "info", 2600);
+    } catch (e) {
+      if (status) status.textContent = e.message;
+      toast(e.message, "err");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "Проверить новые VOD"; }
+    }
+  }
+
+  async function loadCandidates() {
+    const btn = $("#run-candidates-btn");
+    const hint = $("#run-candidates-hint");
+    const channel = $("#run-channel")?.value.trim() || "";
+    const vodSel = $("#run-vod");
+    if (!channel) {
+      toast("Сначала введите канал Twitch", "warn");
+      $("#run-channel")?.focus();
+      return;
+    }
+    if (btn) { btn.disabled = true; btn.textContent = "Анализирую чат…"; }
+    if (hint) hint.textContent = "Загружаю чат и ищу лучшие моменты…";
+    try {
+      const payload = { channel, video_id: vodSel?.value || "", count: 8 };
+      const data = await postJson("/api/candidates", payload);
+      state.candidates = data.candidates || [];
+      state.selectedWindow = null;
+      renderCandidates(data);
+    } catch (e) {
+      if (hint) hint.textContent = e.message;
+      toast(e.message, "err");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "Показать лучшие моменты"; }
+    }
+  }
+
   function applyRunDefaults(s) {
     if (!s) return;
     const channel = $("#run-channel");
@@ -298,6 +492,9 @@
     if (state.mode === "vod" || state.mode === "long") {
       const vodSel = $("#run-vod");
       if (vodSel && vodSel.value) payload.video_id = vodSel.value;
+    }
+    if (state.mode === "vod" && state.selectedWindow) {
+      payload.selected_window = { start: state.selectedWindow.start, end: state.selectedWindow.end };
     }
     if (state.mode === "clips") payload.period = $("#run-period").value;
     if (state.mode === "long") {
@@ -431,6 +628,10 @@
     $("#run-donation-mode").addEventListener("change", updateRunVisibility);
     const loadVodsBtn = $("#load-vods-btn");
     if (loadVodsBtn) loadVodsBtn.addEventListener("click", loadVods);
+    const candidatesBtn = $("#run-candidates-btn");
+    if (candidatesBtn) candidatesBtn.addEventListener("click", loadCandidates);
+    const vodSel = $("#run-vod");
+    if (vodSel) vodSel.addEventListener("change", resetCandidates);
     const localFile = $("#run-local-file");
     if (localFile) localFile.addEventListener("change", () => uploadLocalFile());
     const runForm = $("#run-form");
@@ -1531,6 +1732,51 @@
     times.append(startField, endField);
     grid.appendChild(times);
 
+    const minVod = Number.isFinite(Number(d.vod_min)) ? Number(d.vod_min) : 0;
+    const maxVod = Math.max(Number.isFinite(Number(d.vod_max)) ? Number(d.vod_max) : Number(d.vod_end) + 600, minVod + 60);
+    const timeline = document.createElement("div");
+    timeline.className = "draft-timeline";
+    const startSlider = document.createElement("input");
+    startSlider.type = "range"; startSlider.min = String(minVod); startSlider.max = String(maxVod); startSlider.step = "1";
+    const endSlider = document.createElement("input");
+    endSlider.type = "range"; endSlider.min = String(minVod); endSlider.max = String(maxVod); endSlider.step = "1";
+    const s0 = parseTsInput(startInput.value);
+    const e0 = parseTsInput(endInput.value);
+    startSlider.value = String(Number.isFinite(s0) ? Math.max(minVod, Math.min(maxVod, s0)) : minVod);
+    endSlider.value = String(Number.isFinite(e0) ? Math.max(minVod, Math.min(maxVod, e0)) : maxVod);
+    const startLabel = document.createElement("label");
+    startLabel.textContent = "Таймлайн: начало";
+    startLabel.appendChild(startSlider);
+    const endLabel = document.createElement("label");
+    endLabel.textContent = "Таймлайн: конец";
+    endLabel.appendChild(endSlider);
+    startSlider.addEventListener("input", () => {
+      const eVal = parseTsInput(endInput.value);
+      let value = Number(startSlider.value);
+      const limit = Number.isFinite(eVal) ? eVal - 60 : maxVod - 60;
+      if (value > limit) value = Math.max(minVod, limit);
+      startSlider.value = String(value);
+      startInput.value = fmtTsInput(value);
+    });
+    endSlider.addEventListener("input", () => {
+      const sVal = parseTsInput(startInput.value);
+      let value = Number(endSlider.value);
+      const limit = (Number.isFinite(sVal) ? sVal : minVod) + 60;
+      if (value < limit) value = Math.min(maxVod, limit);
+      endSlider.value = String(value);
+      endInput.value = fmtTsInput(value);
+    });
+    const syncSlidersFromText = () => {
+      const sVal = parseTsInput(startInput.value);
+      const eVal = parseTsInput(endInput.value);
+      if (Number.isFinite(sVal)) startSlider.value = String(Math.max(minVod, Math.min(maxVod, sVal)));
+      if (Number.isFinite(eVal)) endSlider.value = String(Math.max(minVod, Math.min(maxVod, eVal)));
+    };
+    startInput.addEventListener("change", syncSlidersFromText);
+    endInput.addEventListener("change", syncSlidersFromText);
+    timeline.append(startLabel, endLabel);
+    grid.appendChild(timeline);
+
     const descField = document.createElement("label");
     descField.className = "field";
     const descSpan = document.createElement("span");
@@ -2465,6 +2711,10 @@
     if (evalBuild) evalBuild.addEventListener("click", buildEvalStarter);
     const evalRun = $("#eval-run-btn");
     if (evalRun) evalRun.addEventListener("click", runEvalQuality);
+    const watchAdd = $("#watch-add-btn");
+    if (watchAdd) watchAdd.addEventListener("click", addWatchChannel);
+    const watchCheck = $("#watch-check-btn");
+    if (watchCheck) watchCheck.addEventListener("click", checkWatchChannels);
   }
 
   // ------------------------------------------------------------------
@@ -2498,6 +2748,7 @@
     loadDiskInfo();
     loadTrashInfo();
     loadEvalReference();
+    loadWatch();
     resumeLastJob();
   }
 

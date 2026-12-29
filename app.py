@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 from flask import Flask, jsonify, render_template, request, send_from_directory
 
-from clipper import __version__, editor, eval_selection, export as export_mod, feedback, local_llm, pipeline, stt, thumbnails, titles
+from clipper import __version__, editor, eval_selection, export as export_mod, feedback, local_llm, pipeline, stt, thumbnails, titles, watchlist
 from clipper.config import (
     DATA_DIR,
     OUTPUT_DIR,
@@ -421,6 +421,58 @@ def api_local_upload_complete(upload_id: str):
     })
 
 
+@app.post("/api/candidates")
+def api_candidates():
+    """Показывает лучшие моменты VOD с причинами до запуска нарезки."""
+    data = request.get_json(silent=True) or {}
+    settings = load_settings()
+    channel = str(data.get("channel") or "").strip()
+    video_id = str(data.get("video_id") or data.get("vod_id") or "").strip() or None
+    url = str(data.get("url") or "").strip()
+    try:
+        count = int(data.get("count") or 8)
+    except (TypeError, ValueError):
+        count = 8
+    try:
+        result = pipeline.analyze_candidate_moments(
+            settings, channel=channel, video_id=video_id, url=url, count=count,
+        )
+    except pipeline.PipelineError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:  # noqa: BLE001
+        return jsonify({"error": f"Не удалось получить кандидатов: {e}"}), 500
+    return jsonify({"ok": True, **result})
+
+
+@app.get("/api/watch")
+def api_watch_list():
+    return jsonify({"channels": watchlist.load_watch()})
+
+
+@app.post("/api/watch")
+def api_watch_add():
+    data = request.get_json(silent=True) or {}
+    try:
+        channels = watchlist.add_channel(str(data.get("channel") or ""))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"ok": True, "channels": channels})
+
+
+@app.delete("/api/watch/<channel>")
+def api_watch_remove(channel: str):
+    return jsonify({"ok": True, "channels": watchlist.remove_channel(channel)})
+
+
+@app.post("/api/watch/check")
+def api_watch_check():
+    try:
+        channels = watchlist.check_channels()
+    except Exception as e:  # noqa: BLE001
+        return jsonify({"error": f"Не удалось проверить каналы: {e}"}), 500
+    return jsonify({"ok": True, "channels": channels})
+
+
 @app.post("/api/jobs")
 def api_jobs_create():
     data = request.get_json(silent=True) or {}
@@ -456,6 +508,17 @@ def api_jobs_create():
         if not url:
             return jsonify({"error": "Вставьте ссылку на VOD, клип или канал Twitch"}), 400
         params["url"] = url
+    if mode == "vod" and isinstance(data.get("selected_window"), (list, tuple, dict)):
+        sw = data.get("selected_window")
+        try:
+            if isinstance(sw, dict):
+                sw0, sw1 = float(sw.get("start")), float(sw.get("end"))
+            else:
+                sw0, sw1 = float(sw[0]), float(sw[1])
+            if sw0 >= 0 and sw1 > sw0 + 2.0:
+                params["selected_window"] = [sw0, sw1]
+        except (TypeError, ValueError, IndexError):
+            pass
     if mode == "long" and bool(data.get("draft")):
         params["draft"] = True
     if mode == "local":
@@ -707,11 +770,15 @@ def api_history_preview(record_id: str):
     video = OUTPUT_DIR / str(item["file"])
     preview = OUTPUT_DIR / str(item["preview"])
     dur = float(item.get("duration") or 0.0)
+    settings = load_settings()
     ok = thumbnails.make_long_preview(
         video, preview, str(item.get("title") or ""),
         channel=str(item.get("channel_display") or item.get("channel") or ""),
         minutes=dur / 60.0, duration_sec=dur, log=None,
         cover_title=str(item.get("cover_title") or ""),
+        use_theme_art=bool(settings.get("cover_theme_images", True)),
+        theme_game=str(item.get("game") or ""),
+        theme_title=str(item.get("title") or ""),
     )
     if not ok:
         return jsonify({"error": "Не удалось пересобрать обложку"}), 500
@@ -748,6 +815,7 @@ def api_history_preview_options(record_id: str):
             stored.append({"index": idx, "time": round(dur * 0.5, 1), "url": "/media/" + rel})
     if len(stored) >= 2:
         return jsonify({"ok": True, "options": stored})
+    settings = load_settings()
     for idx, frac in enumerate((0.18, 0.48, 0.78), 1):
         t = max(0.6, min(dur - 0.5, dur * frac))
         opt_path = preview.with_name(preview.stem + f"_opt{idx}.jpg")
@@ -757,6 +825,9 @@ def api_history_preview_options(record_id: str):
             minutes=dur / 60.0, duration_sec=dur, at_sec=t, log=None,
             cover_title=str(item.get("cover_title") or ""),
             variant=idx - 1,
+            use_theme_art=bool(settings.get("cover_theme_images", True)),
+            theme_game=str(item.get("game") or ""),
+            theme_title=str(item.get("title") or ""),
         )
         if ok:
             rel = opt_path.relative_to(OUTPUT_DIR).as_posix()

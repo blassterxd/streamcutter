@@ -1107,6 +1107,9 @@ def process_media(
             avoid_ranges=avoid_ranges,
             cover_title=bundle.get("cover_title") or "",
             reaction_times=[float(h["time"]) for h in highlights if h.get("time") is not None],
+            use_theme_art=bool(settings.get("cover_theme_images", True)),
+            theme_game=str(ctx.get("game") or ""),
+            theme_title=title,
         )
         if preview_ok:
             preview_rel = preview_path.relative_to(OUTPUT_DIR).as_posix()
@@ -1129,6 +1132,9 @@ def process_media(
                             cover_title=bundle.get("cover_title") or "",
                             reaction_times=[float(h["time"]) for h in highlights if h.get("time") is not None],
                             variant=vi,
+                            use_theme_art=bool(settings.get("cover_theme_images", True)),
+                            theme_game=str(ctx.get("game") or ""),
+                            theme_title=title,
                         ):
                             opts.append(opt_path)
                     preview_variants = [p.relative_to(OUTPUT_DIR).as_posix() for p in opts]
@@ -1509,6 +1515,7 @@ def _run_vod(
     gql: TwitchGQL,
     login: Optional[str] = None,
     video_id: Optional[str] = None,
+    selected_window: Optional[Sequence[float]] = None,
 ) -> List[dict]:
     log = job.log
     count = int(settings.get("clip_count") or 5)
@@ -1550,6 +1557,19 @@ def _run_vod(
         f"Чат: {stats.get('messages', 0)} сообщений, донат-событий: {len(donations)}, "
         f"найдено моментов: {len(moments)} (порог {stats.get('threshold', '-')})"
     )
+    if selected_window:
+        try:
+            sw0, sw1 = float(selected_window[0]), float(selected_window[1])
+            sw0 = max(0.0, min(duration - 1.0, sw0))
+            sw1 = max(sw0 + 5.0, min(duration, sw1))
+            moments = [{
+                "start": round(sw0, 2), "end": round(sw1, 2), "score": None,
+                "reasons": ["Выбрано вручную по списку кандидатов"],
+                "top_phrase": "", "top_words": [], "msgs": 0, "unique_users": 0,
+            }]
+            log(f"Выбранный вручную момент: {fmt_ts(sw0)}–{fmt_ts(sw1)}")
+        except (TypeError, ValueError, IndexError):
+            pass
     if settings.get("donation_mode") == "cut" and donations:
         interesting_n = sum(1 for d in donations if d.get("interesting"))
         if settings.get("donation_keep_interesting", True):
@@ -2720,6 +2740,85 @@ def _run_local_vod(job, settings: dict, params: dict) -> List[dict]:
     if not results and errors:
         raise PipelineError("Не удалось обработать локальный файл: " + errors[0])
     return results
+class _SilentJob:
+    """Мини-объект для анализа кандидатов без запуска очереди и логов."""
+
+    def __init__(self):
+        self.cancelled = False
+
+    def log(self, msg: str, level: str = "info") -> None:
+        pass
+
+    def set_progress(self, pct: float, stage: str = "") -> None:
+        pass
+
+
+def analyze_candidate_moments(
+    settings: dict,
+    channel: str = "",
+    video_id: Optional[str] = None,
+    url: str = "",
+    count: int = 8,
+) -> dict:
+    """Возвращает лучшие моменты VOD с оценкой и причинами — для выбора до рендера."""
+    gql = TwitchGQL(timeout=20)
+    job = _SilentJob()
+    login = normalize_login(channel or "") or None
+    vod_id = str(video_id or "").strip() or None
+    if url:
+        info = detect_input(str(url))
+        if info.get("type") == "vod" and not vod_id:
+            vod_id = info.get("video_id")
+        elif info.get("type") == "channel" and not login:
+            login = info.get("login")
+    if not login and not vod_id:
+        raise PipelineError("Укажите канал Twitch или ссылку на VOD")
+    meta = _resolve_vod_meta(job, gql, login, vod_id)
+    messages = _fetch_chat(job, settings, gql, meta["video_id"], meta["duration"], 4.0, 45.0)
+    n = max(1, min(20, int(count or 8)))
+    analysis = analyze_chat(
+        messages, meta["duration"],
+        options={
+            "clip_count": n + 3,
+            "clip_min_sec": settings.get("clip_min_sec"),
+            "clip_max_sec": settings.get("clip_max_sec"),
+            "donation_mode": settings.get("donation_mode"),
+            "keep_interesting": bool(settings.get("donation_keep_interesting", True)),
+            "donation_window_before": 4.0,
+            "donation_window_after": 14.0,
+        },
+    )
+    candidates = []
+    for idx, moment in enumerate((analysis.get("moments") or [])[:n], 1):
+        try:
+            s, e = float(moment.get("start") or 0.0), float(moment.get("end") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if e <= s:
+            continue
+        candidates.append({
+            "index": idx,
+            "start": round(s, 2),
+            "end": round(e, 2),
+            "duration": round(e - s, 2),
+            "score": moment.get("score"),
+            "reasons": list(moment.get("reasons") or []),
+            "top_phrase": str(moment.get("top_phrase") or ""),
+            "top_words": list(moment.get("top_words") or [])[:8],
+            "chat_msgs": moment.get("msgs") or 0,
+            "chat_users": moment.get("unique_users") or 0,
+        })
+    return {
+        "video_id": meta["video_id"],
+        "title": meta["source_title"],
+        "channel": meta["creator_login"],
+        "channel_display": meta["creator_name"],
+        "game": meta["game"],
+        "duration": meta["duration"],
+        "candidates": candidates,
+        "warnings": list(analysis.get("warnings") or []),
+        "weights": feedback.selection_weights(),
+    }
 
 
 def run(job, params: dict, settings: dict) -> List[dict]:
@@ -2740,7 +2839,10 @@ def run(job, params: dict, settings: dict) -> List[dict]:
             if not login:
                 raise PipelineError("Укажите канал Twitch (логин)")
             vod_id = str(params.get("video_id") or "").strip() or None
-            return _run_vod(job, settings, gql, login=login, video_id=vod_id)
+            return _run_vod(
+                job, settings, gql, login=login, video_id=vod_id,
+                selected_window=params.get("selected_window"),
+            )
         if mode == "long":
             login = normalize_login(params.get("channel") or settings.get("twitch_channel") or "")
             if not login:

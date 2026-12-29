@@ -274,6 +274,32 @@ def export_record(record_id: str, template_name: str = "") -> Optional[dict]:
     }
     (out_dir / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     copied.append("metadata.json")
+    # Человекочитаемая памятка для загрузки: не нужно открывать JSON вручную.
+    try:
+        main = items[0] if items else {}
+        readme = [
+            "StreamCutter — пакет для загрузки",
+            "=" * 36,
+            "",
+            f"Название: {main.get('title') or rec.get('title') or ''}",
+            "",
+            "Описание:",
+            str(main.get("description") or "").strip(),
+            "",
+            "Теги: " + str(main.get("tags") or "").strip(),
+            "",
+            "Файлы пакета:",
+            "- основное видео и обложка;",
+            "- папка shorts — вертикальные ролики;",
+            "- metadata.json / metadata.csv — метаданные для загрузки.",
+            "",
+            f"Источник: {rec.get('source_url') or ''}".strip(),
+            "",
+        ]
+        (out_dir / "README.txt").write_text("\n".join(readme), encoding="utf-8")
+        copied.append("README.txt")
+    except OSError:
+        pass
     with (out_dir / "metadata.csv").open("w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(["type", "title", "description", "tags", "file", "preview", "duration", "source_url", "channel", "template"])

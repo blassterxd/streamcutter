@@ -3143,5 +3143,92 @@ class UpgradeFromClaudeTests(unittest.TestCase):
         self.assertGreater(info2["removed_sec"], 100.0)
 
 
+class NewFeatureTests(unittest.TestCase):
+    def test_cover_theme_queries_and_local_asset(self):
+        from clipper import cover_themes
+
+        q = cover_themes.theme_queries("Just Chatting", "смотрю фильм")
+        self.assertTrue(q)
+        self.assertLessEqual(len(q), 4)
+        self.assertEqual(len(q), len(set(q)))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "default").mkdir()
+            asset = root / "default" / "theme.jpg"
+            asset.write_bytes(b"fake")
+            with mock.patch.object(cover_themes, "LOCAL_DIR", root):
+                got = cover_themes.find_theme_image("Неизвестная игра", "тест", allow_network=False)
+            self.assertEqual(got, asset)
+
+    def test_watchlist_add_and_check_new_vods(self):
+        from clipper import watchlist
+
+        with tempfile.TemporaryDirectory() as td:
+            wp = Path(td) / "watch.json"
+            with mock.patch.object(watchlist, "WATCH_PATH", wp):
+                items = watchlist.add_channel("https://twitch.tv/Stintik")
+                self.assertEqual([x["channel"] for x in items], ["stintik"])
+                watchlist.add_channel("stintik")
+                self.assertEqual(len(watchlist.load_watch()), 1)
+
+                class FakeGQL:
+                    def __init__(self, *a, **k):
+                        pass
+
+                    def get_videos(self, login, first=5):
+                        return [{"id": "2", "title": "second", "length_seconds": 10, "created_at": "", "game": ""}]
+
+                with mock.patch.object(watchlist, "TwitchGQL", FakeGQL):
+                    checked = watchlist.check_channels()
+                    self.assertEqual(checked[0]["known_ids"], ["2"])
+                    self.assertEqual(checked[0]["new_vods"], [])
+
+                class FakeGQL2(FakeGQL):
+                    def get_videos(self, login, first=5):
+                        return [
+                            {"id": "3", "title": "third", "length_seconds": 10, "created_at": "", "game": ""},
+                            {"id": "2", "title": "second", "length_seconds": 10, "created_at": "", "game": ""},
+                        ]
+
+                with mock.patch.object(watchlist, "TwitchGQL", FakeGQL2):
+                    checked = watchlist.check_channels()
+                self.assertEqual([v["id"] for v in checked[0]["new_vods"]], ["3"])
+                self.assertEqual(watchlist.remove_channel("stintik"), [])
+
+    def test_candidate_moments_have_reasons_and_api(self):
+        from clipper import pipeline
+        import app as appmod
+
+        meta = {
+            "video_id": "1", "duration": 100.0, "creator_login": "chan",
+            "creator_name": "Chan", "game": "Dota 2", "source_title": "VOD",
+            "source_url": "https://www.twitch.tv/videos/1", "created_at": "",
+        }
+        analysis = {
+            "moments": [{
+                "start": 10.0, "end": 40.0, "score": 42.0, "reasons": ["пик чата"],
+                "top_phrase": "вау", "top_words": ["вау"], "msgs": 12, "unique_users": 5,
+            }],
+            "warnings": [],
+        }
+        settings = {
+            "clip_count": 5, "clip_min_sec": 25, "clip_max_sec": 55,
+            "donation_mode": "cut", "donation_keep_interesting": True,
+        }
+        with mock.patch.object(pipeline, "TwitchGQL"), \
+                mock.patch.object(pipeline, "_resolve_vod_meta", return_value=meta), \
+                mock.patch.object(pipeline, "_fetch_chat", return_value=[]), \
+                mock.patch.object(pipeline, "analyze_chat", return_value=analysis):
+            res = pipeline.analyze_candidate_moments(settings, channel="chan")
+        self.assertEqual(res["candidates"][0]["start"], 10.0)
+        self.assertIn("пик чата", res["candidates"][0]["reasons"])
+        self.assertIn("weights", res)
+
+        with mock.patch.object(appmod.pipeline, "analyze_candidate_moments", return_value={"video_id": "1", "candidates": [{"start": 1.0, "end": 30.0}]}):
+            resp = appmod.app.test_client().post("/api/candidates", json={"channel": "chan"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["candidates"][0]["start"], 1.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

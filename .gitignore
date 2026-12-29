@@ -14,4 +14,6 @@ data/imports/
 data/feedback.json
 data/reference_sets.json
 data/export_templates.json
+data/cover_themes/
+data/watch.json
 *.tmp

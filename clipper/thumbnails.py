@@ -1589,16 +1589,19 @@ def _theme_accent(text: str):
     return _AMBER
 
 
-def _compose_right_panel(img, bg_source, accent=None):
+def _compose_right_panel(img, bg_source, accent=None, texture_source=None):
     """Дизайнерская правая панель: глубокий градиент, цветной свет и диагональный срез."""
     from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
     accent = accent or _AMBER
     base = img.convert("RGBA").copy()
-    # Текстура фона едва заметна (22%), чтобы не просвечивали чужие окна и таблицы.
-    texture = bg_source.convert("RGB").resize((W, H), Image.LANCZOS).filter(ImageFilter.GaussianBlur(28))
-    texture = ImageEnhance.Color(texture).enhance(1.25)
-    texture = ImageEnhance.Brightness(texture).enhance(0.42)
+    # Текстура фона едва заметна, чтобы не просвечивали чужие окна и таблицы.
+    # Тематическая картинка из кэша становится чуть заметнее, но остаётся фоном.
+    src = texture_source if texture_source is not None else bg_source
+    blur_r = 18 if texture_source is not None else 28
+    texture = src.convert("RGB").resize((W, H), Image.LANCZOS).filter(ImageFilter.GaussianBlur(blur_r))
+    texture = ImageEnhance.Color(texture).enhance(1.32 if texture_source is not None else 1.25)
+    texture = ImageEnhance.Brightness(texture).enhance(0.58 if texture_source is not None else 0.42)
     grad = Image.new("RGB", (1, H))
     gd = ImageDraw.Draw(grad)
     ar, ag, ab = [int(v) for v in accent[:3]]
@@ -1610,7 +1613,7 @@ def _compose_right_panel(img, bg_source, accent=None):
             int(64 + (26 - 64) * t),
         ))
     solid = grad.resize((W, H))
-    panel = Image.blend(texture, solid, 0.80).convert("RGBA")
+    panel = Image.blend(texture, solid, 0.68 if texture_source is not None else 0.80).convert("RGBA")
 
     glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     gd = ImageDraw.Draw(glow)
@@ -1655,6 +1658,9 @@ def make_long_preview(
     cover_title: Optional[str] = None,
     reaction_times: Optional[Sequence[float]] = None,
     variant: int = 0,
+    use_theme_art: bool = True,
+    theme_game: str = "",
+    theme_title: str = "",
 ) -> bool:
     """Создаёт YouTube-обложку 1280×720: короткий заголовок, удачный кадр и стример."""
     try:
@@ -1675,6 +1681,16 @@ def make_long_preview(
                 clean_title = _short_cover_title(clean_title, channel, max_words=4, max_chars=30)
         else:
             clean_title = _short_cover_title(title, channel, max_words=4, max_chars=30)
+        theme_path = None
+        if use_theme_art and (theme_game or theme_title or clean_title):
+            try:
+                from . import cover_themes
+                theme_path = cover_themes.find_theme_image(
+                    theme_game, theme_title or clean_title, log=log,
+                )
+            except Exception as e:  # noqa: BLE001
+                _log(log, f"Превью: тематический фон не найден ({e})", "debug")
+                theme_path = None
         times = _candidate_times(duration_sec, at_sec, reaction_times=reaction_times)
         candidates: List[dict] = []
         for idx, t in enumerate(times):
@@ -1835,7 +1851,21 @@ def make_long_preview(
                     _log(log, f"Превью: не удалось перекадрировать фон ({e})", "debug")
             graded = _apply_color_grade(base_frame)
         theme_accent = _theme_accent(clean_title)
-        img = _compose_right_panel(graded.convert("RGBA"), graded, accent=theme_accent)
+        theme_img = None
+        if theme_path is not None:
+            try:
+                from PIL import ImageEnhance
+                theme_img = Image.open(theme_path).convert("RGB").resize((W, H), Image.LANCZOS)
+                theme_img = ImageEnhance.Color(theme_img).enhance(1.15)
+                # Тематическая картинка остаётся атмосферным фоном и не мешает тексту/стримеру.
+                graded = Image.blend(graded, theme_img, 0.24)
+                _log(log, f"Превью: тематический фон — {Path(theme_path).name}")
+            except Exception as e:  # noqa: BLE001
+                _log(log, f"Превью: тематический фон не применён ({e})", "debug")
+                theme_img = None
+        img = _compose_right_panel(
+            graded.convert("RGBA"), graded, accent=theme_accent, texture_source=theme_img,
+        )
         img = _darken_left(img)
         img = _darken_bottom(img)
 

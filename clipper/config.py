@@ -75,6 +75,7 @@ DEFAULTS = {
     "vod_cache_limit_gb": 5.0,    # авто-лимит кэша скачанных фрагментов VOD (0 = без лимита)
     "export_keep_days": 14.0,     # старые папки output/export удаляются при очистке
     "cover_avoid_alerts": True,   # обходить чужие донат-алерты на обложках
+    "cover_theme_images": True,   # добавлять тематические фоновые картинки (CC0/PD, Openverse) на обложки
     # Длинные видео (истории/реакции): 0 = авто по активности чата (3–60 мин)
     "long_minutes": 0,
     # Сколько длинных роликов делать: 0 = авто (до 5 сильных независимых окон)
@@ -199,6 +200,7 @@ def normalize_settings(raw: dict) -> dict:
         DEFAULTS["export_keep_days"], 0.0, 365.0,
     )
     s["cover_avoid_alerts"] = _as_bool(s.get("cover_avoid_alerts", DEFAULTS["cover_avoid_alerts"]), DEFAULTS["cover_avoid_alerts"])
+    s["cover_theme_images"] = _as_bool(s.get("cover_theme_images", DEFAULTS["cover_theme_images"]), DEFAULTS["cover_theme_images"])
     font = str(s.get("subtitles_font") or DEFAULTS["subtitles_font"]).strip()[:40]
     s["subtitles_font"] = font or DEFAULTS["subtitles_font"]
     long_minutes = _as_int(s["long_minutes"], DEFAULTS["long_minutes"], 0, 90)
