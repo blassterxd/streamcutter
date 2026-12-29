@@ -150,16 +150,31 @@ def evaluate_set(raw: dict) -> dict:
             continue
         if e > s + 1.0:
             expected.append((max(0.0, s), min(duration or e, e)))
-    words = raw.get("words") if isinstance(raw.get("words"), list) and raw.get("words") else None
-    if not words:
-        words = words_from_transcript(str(raw.get("transcript") or ""), duration)
+    predicted = None
+    long_mode = raw.get("kind") == "long" and isinstance(raw.get("messages"), list)
+    if long_mode:
+        from .chat_analyzer import find_long_windows
+
+        opts = dict(raw.get("options") or {"long_minutes": 0, "long_count": 0})
+        res = find_long_windows(raw.get("messages") or [], duration, opts)
+        predicted = [
+            (float(m["start"]), float(m["end"]))
+            for m in (res.get("moments") or [])
+            if isinstance(m, dict) and "start" in m and "end" in m
+        ]
+        words = [{"start": 0.0, "end": 1.0, "word": "chat"}]
+    else:
+        words = raw.get("words") if isinstance(raw.get("words"), list) and raw.get("words") else None
+        if not words:
+            words = words_from_transcript(str(raw.get("transcript") or ""), duration)
     if not expected or duration <= 0 or not words:
         return {
             "name": name, "error": "нет слов/ожидаемых окон/длительности",
             "expected": [[a, b] for a, b in expected], "predicted": [],
             "avg_iou": 0.0, "recall": 0.0, "precision": 0.0, "f1": 0.0,
         }
-    predicted = shorts.pick_short_windows(words, duration, count=len(expected), window_sec=40.0)
+    if predicted is None:
+        predicted = shorts.pick_short_windows(words, duration, count=len(expected), window_sec=40.0)
     pairs = []
     for exp in expected:
         best_iou, best_pred = 0.0, None
@@ -191,7 +206,7 @@ def evaluate_set(raw: dict) -> dict:
         "recall": round(recall, 3),
         "precision": round(precision, 3),
         "f1": round(f1, 3),
-        "words_source": "provided" if raw.get("words") else "transcript_approx",
+        "words_source": "long_chat" if long_mode else ("provided" if raw.get("words") else "transcript_approx"),
     }
 
 

@@ -710,6 +710,7 @@ def api_history_preview(record_id: str):
         video, preview, str(item.get("title") or ""),
         channel=str(item.get("channel_display") or item.get("channel") or ""),
         minutes=dur / 60.0, duration_sec=dur, log=None,
+        cover_title=str(item.get("cover_title") or ""),
     )
     if not ok:
         return jsonify({"error": "Не удалось пересобрать обложку"}), 500
@@ -737,6 +738,7 @@ def api_history_preview_options(record_id: str):
             video, opt_path, str(item.get("title") or ""),
             channel=str(item.get("channel_display") or item.get("channel") or ""),
             minutes=dur / 60.0, duration_sec=dur, at_sec=t, log=None,
+            cover_title=str(item.get("cover_title") or ""),
         )
         if ok:
             rel = opt_path.relative_to(OUTPUT_DIR).as_posix()

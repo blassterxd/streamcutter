@@ -379,12 +379,13 @@ LONG_SYSTEM_PROMPT = """Ты — редактор длинных видео с T
 - kind: "story" — стример рассказывает историю или что-то объясняет; "reaction" — смотрит видео/ролик и реагирует; "topic" — обсуждение, разговор, другой формат;
 - topic: главную тему фрагмента коротко (3–7 слов), по сути, без мусорных фраз и междометий;
 - title (на русском до 75 символов, без мата, оскорблений, эмодзи и обмана):
-  * reaction — обязательно формат «{СТРИМЕР} СМОТРИТ: <что именно смотрит / название ролика или его суть>». Если известно название оригинала — используй его, а не общие слова «видео»/«ролик»;
-  * story — формат «{СТРИМЕР} РАССКАЗАЛ: <конкретная завязка или поворот>» или яркая цитата в «…» + «— {СТРИМЕР}»;
-  * topic — формат «{СТРИМЕР} ОБСУЖДАЕТ: <суть разговора/события>» или конкретная тема + «| {СТРИМЕР}»;
+  * reaction — формат «{СТРИМЕР} СМОТРИТ: <что именно смотрит / название ролика или его суть>». Если известно название оригинала — используй его, а не общие слова «видео»/«ролик»; можно и вопрос/цитату в начале, если это сильнее;
+  * story — НЕ ограничивайся шаблоном: ставь вперёд конфликт, вопрос или яркую цитату («…» — {СТРИМЕР}), имя можно добавить в конец; шаблон «{СТРИМЕР} РАССКАЗАЛ: …» оставь только как запасной;
+  * topic — тоже начинай с сути, вопроса или интриги, имя — в конец или после «|»; «{СТРИМЕР} ОБСУЖДАЕТ: …» — лишь запасной вариант;
   * хорошие приёмы: цифра/сумма/факт, вопрос, цитата, «впервые», «никогда», «как …»; запрещены общие фразы вроде «история со стрима», «жёсткий момент», «смотрим видео» без конкретики и обрубки слов;
+  * ВСЕ цифры и суммы в заголовке и cover_title должны быть в стенограмме; не выдумывай факты и не меняй сумму;
   * не начинай с «Короче», «Ну», «Вот», «Слушай», «Сегодня»;
-- cover_title: очень короткий заголовок для обложки — 2–4 слова, до 28 символов, самое цепкое и понятное: цифра, сумма, вопрос или суть истории; без кавычек, эмодзи и мата;
+- cover_title: очень короткий заголовок для обложки — 2–4 слова, до 28 символов, самое цепкое и понятное: цифра, сумма, вопрос или суть истории; без кавычек, эмодзи и мата; НЕ отрывай предлог от следующего слова;
 - description: 1–2 предложения описания;
 - hashtags: 3–5 хештегов;
 - source_query: если стример смотрит видео с YouTube и из стенограммы понятно, какое именно — название этого ролика или короткий поисковый запрос для YouTube (до 100 символов); иначе пустая строка;
@@ -403,13 +404,95 @@ _STORY_WORDS = (
 )
 
 
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
+_STORY_SIGNAL_RE = re.compile(
+    r"(?i)(\d|миллион|тысяч|рубл|долл|секрет|шок|впервые|никогда|оказывается|"
+    r"внезапно|на самом деле|представь|что если|почему|зачем|как\s+так|жесть|правда)"
+)
+
+
 def _sample_transcript(text: str, limit: int = 5200) -> str:
+    """Блочная выжимка стенограммы: покрывает весь ролик, а не только края.
+
+    Делит текст на блоки и берёт из каждого начало/конец и самые сильные
+    предложения (цифры, вопросы, повороты), чтобы кульминация в середине
+    не терялась при длинной стенограмме.
+    """
     text = _clean(text)
     if len(text) <= limit:
         return text
-    part = max(200, (limit - 40) // 3)
-    middle = len(text) // 2
-    return text[:part] + " … " + text[middle - part // 2: middle + part // 2] + " … " + text[-part:]
+    sentences = [s.strip() for s in _CLAUSE_SPLIT_RE.split(text) if s.strip()]
+    if len(sentences) <= 4:
+        return text[: max(0, limit - 1)].rstrip() + "…"
+    n_blocks = max(4, min(8, limit // 650))
+    n_blocks = min(n_blocks, len(sentences))
+    per_block = max(120, (limit - 40) // n_blocks)
+    parts: List[str] = []
+    for bi in range(n_blocks):
+        lo = bi * len(sentences) // n_blocks
+        hi = max(lo + 1, (bi + 1) * len(sentences) // n_blocks)
+        block = sentences[lo:hi]
+        if len(block) <= 2:
+            picked = block
+        else:
+            ranked = sorted(
+                range(len(block)),
+                key=lambda i: (
+                    -(
+                        (2.0 if _STORY_SIGNAL_RE.search(block[i]) else 0.0)
+                        + (1.6 if block[i].rstrip().endswith(("?", "!")) else 0.0)
+                        + min(1.0, len(block[i]) / 140.0)
+                    ),
+                    i,
+                ),
+            )
+            keep_idx = {0, len(block) - 1}
+            keep_idx.update(ranked[:2])
+            picked = [block[i] for i in sorted(keep_idx)]
+        chunk = " ".join(picked)
+        if len(chunk) > per_block:
+            chunk = chunk[: per_block - 1].rsplit(" ", 1)[0].rstrip(" ,;:—-") + "…"
+        if chunk:
+            parts.append(chunk)
+    out = " … ".join(parts)
+    if len(out) > limit:
+        out = out[: limit - 1].rsplit(" ", 1)[0].rstrip() + "…"
+    return out
+
+
+_SMALL_NUM_WORDS = {
+    "ноль": "0", "один": "1", "одна": "1", "два": "2", "две": "2", "три": "3",
+    "четыре": "4", "пять": "5", "шесть": "6", "семь": "7", "восемь": "8",
+    "девять": "9", "десять": "10", "одиннадцать": "11", "двенадцать": "12",
+    "двадцать": "20", "тридцать": "30", "сорок": "40", "пятьдесят": "50",
+    "сто": "100", "тысяча": "1000", "миллион": "миллион", "миллиард": "миллиард",
+}
+
+
+def _numeric_tokens(text: str) -> set:
+    low = (text or "").lower().replace("ё", "е")
+    out = set()
+    for m in re.finditer(r"\d+(?:[.,]\d+)?", low):
+        out.add(m.group(0).replace(",", "."))
+    for word in re.findall(r"[а-яa-z]+", low):
+        if word in _SMALL_NUM_WORDS:
+            out.add(_SMALL_NUM_WORDS[word])
+    return out
+
+
+def _title_facts_supported(title: str, transcript: str, channel: str = "") -> bool:
+    """Заголовок не должен обещать цифру/сумму, которой нет в стенограмме."""
+    check = title or ""
+    if channel:
+        check = re.sub(re.escape(channel), " ", check, flags=re.IGNORECASE)
+    title_nums = _numeric_tokens(check)
+    if not title_nums:
+        return True
+    source = _numeric_tokens(transcript)
+    if not source:
+        return False
+    # Цифра должна встретиться в исходнике целиком (10 = 10; 20 ≠ 2).
+    return all(num in source for num in title_nums)
 
 
 def build_long_user_prompt(context: dict) -> str:
@@ -799,16 +882,38 @@ def fallback_long_bundle(context: dict, pf: ProfanityFilter) -> dict:
     else:
         subject = topic or phrase
         verb = "РАССКАЗАЛ" if kind == "story" else "ОБСУЖДАЕТ"
-        if subject and _looks_like_quote(subject):
-            title = fit(f"«{subject}» — {channel}")
-        elif subject:
+        quote_first = ""
+        if subject:
+            quote_first = fit(f"«{subject}» — {channel}") if channel else fit(f"«{subject}»")
+            if not quote_first:
+                quote_first = fit(f"«{subject}»")
+        # Если впереди есть цифра/вопрос/яркая реплика — ставим её в начало,
+        # как у популярных нарезок; шаблон «СТРИМЕР РАССКАЗАЛ» остаётся запасным.
+        prefer_quote = bool(
+            subject and (
+                _looks_like_quote(subject)
+                or subject.rstrip().endswith(("!", "?"))
+                or re.search(r"\d", subject)
+                or subject.startswith("«")
+            )
+        )
+        template_title = ""
+        if subject:
             core = subject
             if short_cover and (len(subject) > 38 or len(subject.split()) > 6):
                 core = short_cover
-            title = fit(f"{ch_up} {verb}: {core}")
+            template_title = fit(f"{ch_up} {verb}: {core}")
+        if prefer_quote and quote_first:
+            title = quote_first
+            add_variant(variants, title)
+            add_variant(variants, template_title)
         else:
+            title = template_title or (quote_first if quote_first else "")
+            add_variant(variants, title)
+            add_variant(variants, quote_first)
+        if not title:
             title = fit(f"{ch_up}: нарезка со стрима")
-        add_variant(variants, title)
+            add_variant(variants, title)
         if subject and title and subject.casefold() not in title.casefold():
             add_variant(variants, f"{ch_up} {verb}: {subject}")
         for alt in top_headlines[1:]:
@@ -817,7 +922,7 @@ def fallback_long_bundle(context: dict, pf: ProfanityFilter) -> dict:
             if _looks_like_quote(alt):
                 add_variant(variants, f"«{alt}» — {channel}")
             else:
-                add_variant(variants, f"{ch_up} {verb}: {alt}")
+                add_variant(variants, f"«{alt}» — {channel}")
         if len(variants) < 3 and phrase:
             add_variant(variants, f"{ch_up}: {phrase}")
         if len(variants) < 3 and subject:
@@ -872,6 +977,10 @@ def generate_long_bundle(
         try:
             raw = _llm_request(settings, LONG_SYSTEM_PROMPT, build_long_user_prompt(context))
             title = sanitize_title(str(raw.get("title") or ""), pf, 70)
+            channel_name = str(context.get("channel_display") or context.get("channel") or "")
+            if title and not _title_facts_supported(title, str(context.get("transcript") or ""), channel_name):
+                logmsg("LLM придумала цифру/сумму, которой нет в стенограмме — беру проверенный офлайн-вариант", "warn")
+                return fb
             if title:
                 kind = str(raw.get("kind") or "").strip().lower()
                 if kind not in ("story", "reaction", "topic"):
@@ -885,6 +994,8 @@ def generate_long_bundle(
                 source_query = sanitize_description(str(raw.get("source_query") or ""), pf, 120)
                 raw_cover = str(raw.get("cover_title") or "").strip()
                 cover_title = make_cover_title(raw_cover, pf, 30) if raw_cover else ""
+                if cover_title and not _title_facts_supported(cover_title, str(context.get("transcript") or ""), channel_name):
+                    cover_title = ""
                 if not cover_title:
                     cover_title = fb.get("cover_title") or make_cover_title(topic or title, pf, 30)
                 variants = _variants_from_raw(

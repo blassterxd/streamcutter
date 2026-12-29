@@ -67,19 +67,31 @@ def _find_font(names: Sequence[str]) -> str:
     return "arial.ttf"
 
 
+_LINE_TAIL_STOPWORDS = {
+    "в", "во", "на", "с", "со", "к", "ко", "о", "об", "от", "до", "по", "за", "из",
+    "у", "без", "для", "при", "про", "над", "под", "перед", "через", "между", "и", "а",
+    "но", "или", "что", "чтобы", "как", "не", "ни", "же", "ли", "бы", "—", "–", "-",
+}
+
+
 def _wrap_text(draw, text: str, font, max_width: float) -> List[str]:
     words = (text or "").split()
     lines: List[str] = []
-    cur = ""
+    cur: List[str] = []
     for word in words:
-        cand = (cur + " " + word).strip()
+        cand = " ".join(cur + [word]).strip()
         if not cur or draw.textlength(cand, font=font) <= max_width:
-            cur = cand
+            cur.append(word)
         else:
-            lines.append(cur)
-            cur = word
+            carry: List[str] = []
+            # Не оставляем предлог/союз висеть в конце строки: переносим его
+            # вместе со следующим словом («ЗАЙДИ» / «В ДОМ», а не «ЗАЙДИ В» / «ДОМ»).
+            while len(cur) > 1 and cur[-1].lower().strip(".,!?;:—-\"'«»") in _LINE_TAIL_STOPWORDS:
+                carry.insert(0, cur.pop())
+            lines.append(" ".join(cur))
+            cur = carry + [word]
     if cur:
-        lines.append(cur)
+        lines.append(" ".join(cur))
     return lines or [""]
 
 
@@ -1539,30 +1551,34 @@ def make_long_preview(
                 continue
             chat_region = _detect_chat_region(raw)
             prepared = _prepare_frame(raw, chat_region)
-            score = float(_interest_score(prepared))
+            bg_score = float(_interest_score(prepared))
             face = _pick_corner_face(prepared)
             expression = _expression_score(prepared, face=face)
-            score += 55.0 * float(expression.get("score") or 0.0)
+            face_score = 55.0 * float(expression.get("score") or 0.0) + (25.0 if face else 0.0)
             chrome_factor = _chrome_penalty(prepared)
             if chrome_factor < 1.0:
-                score *= chrome_factor
+                bg_score *= chrome_factor
                 _log(log, f"Превью: кадр {float(t):.1f} с похож на окно браузера — штраф", "debug")
             if avoid_ranges and any(float(a) - 1.0 <= float(t) <= float(b) + 1.0 for a, b in avoid_ranges if float(b) >= float(a)):
-                score *= 0.05
+                bg_score *= 0.05
                 _log(log, f"Превью: кадр {float(t):.1f} с приходится на донат-алерт — штраф", "debug")
             alert = _detect_alert_overlay(prepared)
             if alert["score"] > 0.15:
-                score *= max(0.05, 1.0 - min(1.0, float(alert["score"])) * 0.92)
+                bg_score *= max(0.05, 1.0 - min(1.0, float(alert["score"])) * 0.92)
                 _log(
                     log,
                     f"Превью: на кадре {float(t):.1f} с найдена яркая плашка (похоже на донат-алерт, "
                     f"оценка {alert['score']:.2f}) — штраф",
                     "debug",
                 )
+            if _is_plain_frame(prepared):
+                bg_score *= 0.35
             candidates.append({
                 "time": float(t),
                 "img": prepared,
-                "score": score,
+                "score": bg_score + face_score,
+                "bg_score": bg_score,
+                "face_score": face_score,
                 "chat": chat_region,
                 "alert": alert,
                 "expression": expression,
@@ -1572,18 +1588,23 @@ def make_long_preview(
             _log(log, "Превью: не удалось взять кадр из видео", "warn")
             return False
         candidates.sort(key=lambda c: -c["score"])
-        top_score = float(candidates[0]["score"])
-        best = candidates[0]
-
-        # Вырезаем стримера из веб-камеры на 1–3 лучших кадрах (без явно плохих)
+        # Лицо/эмоцию и фон выбираем раздельно: стример может быть выразительнее
+        # в одном кадре, а интересный фон (без вебкамеры и плашек) — в другом.
+        bg_best = max(candidates, key=lambda c: (float(c.get("bg_score") or 0.0), -float(c["time"])))
+        face_order = sorted(
+            candidates,
+            key=lambda c: (-float(c.get("face_score") or 0.0), -float(c.get("bg_score") or 0.0)),
+        )
         cutout_img = None
-        best_cut_area = 0
+        best_cut_rank = -1.0
         best_webcam_rect = None
-        for cand in candidates[:4]:
-            if float(cand["score"]) < top_score * 0.70:
+        face_best = None
+        for cand in face_order[:5]:
+            cand_face = cand.get("face") or _pick_corner_face(cand["img"])
+            if not cand_face:
                 continue
             try:
-                res = _extract_streamer_cutout(cand["img"], log=log, face=cand.get("face"))
+                res = _extract_streamer_cutout(cand["img"], log=log, face=cand_face)
             except Exception as e:  # noqa: BLE001
                 _log(log, f"Превью: вырезка стримера не удалась ({e})", "debug")
                 res = None
@@ -1591,22 +1612,34 @@ def make_long_preview(
                 continue
             cut, webcam_rect = res
             area = cut.width * cut.height
-            if area > best_cut_area:
-                best_cut_area = area
+            rank = float(cand.get("face_score") or 0.0) + min(30.0, area / 8000.0)
+            if rank > best_cut_rank:
+                best_cut_rank = rank
                 cutout_img = cut
                 best_webcam_rect = webcam_rect
-                best = cand
+                face_best = cand
+                face_best["face"] = cand_face
+        if face_best is None:
+            face_best = next((c for c in face_order if c.get("face") or _pick_corner_face(c["img"])), face_order[0])
+            face_best["face"] = face_best.get("face") or _pick_corner_face(face_best["img"])
+        best = bg_best
         chat = best.get("chat")
         chat_txt = f", чат срезан: {chat[0]} {chat[1] * 100:.0f}%" if chat else ""
         alert_best = best.get("alert") or {}
-        expr_best = best.get("expression") or {}
+        expr_best = face_best.get("expression") or {}
         alert_txt = f", алертов на кадре: {len(alert_best.get('boxes') or [])}" if float(alert_best.get("score") or 0) > 0.15 else ""
         expr_txt = f", реакция {float(expr_best.get('score') or 0):.2f}" if float(expr_best.get("score") or 0) > 0 else ""
-        _log(log, f"Превью: выбран кадр на {best['time']:.1f} с (выразительность {best['score']:.1f}{expr_txt}{chat_txt}{alert_txt})")
+        _log(
+            log,
+            f"Превью: фон — кадр {best['time']:.1f} с (интерес {float(best.get('bg_score') or 0):.1f}), "
+            f"стример — кадр {face_best['time']:.1f} с{expr_txt}{chat_txt}{alert_txt}",
+        )
         _log(log, f"Превью: заголовок обложки — «{clean_title}»")
 
         source_frame = best["img"]
+        face_frame = face_best["img"]
         best_face = best.get("face") or _pick_corner_face(source_frame)
+        face_face = face_best.get("face") or _pick_corner_face(face_frame)
         base_frame = source_frame
         if alert_best and alert_best.get("boxes") and float(alert_best.get("score") or 0) > 0.15:
             try:
@@ -1616,9 +1649,9 @@ def make_long_preview(
                 _log(log, f"Превью: не удалось убрать плашку ({e})", "debug")
 
         portrait = None
-        if cutout_img is None and best_face is not None:
+        if cutout_img is None and face_face is not None:
             try:
-                portrait = _make_portrait_card(source_frame, best_face)
+                portrait = _make_portrait_card(face_frame, face_face)
             except Exception as e:  # noqa: BLE001
                 _log(log, f"Превью: портрет стримера не создан ({e})", "debug")
                 portrait = None

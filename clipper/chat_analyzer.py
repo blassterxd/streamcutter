@@ -643,6 +643,7 @@ def find_long_windows(
     bins_score = [0.0] * nbins
     bins_greet = [0] * nbins
     bins_text = [0] * nbins
+    bins_laugh = [0] * nbins
     for m in msgs:
         idx = min(nbins - 1, max(0, int(m["t"] / BIN_SEC)))
         bins_msgs[idx] += 1
@@ -657,9 +658,30 @@ def find_long_windows(
             bonus += 0.6
         if "!" in text or "?" in text:
             bonus += 0.2
+        if HYPE_RE.search(text):
+            bonus += 1.1
+            bins_laugh[idx] += 1
         bins_bonus[idx] += bonus
+    audio_peaks = list(opts.get("audio_peaks") or [])
+    bins_audio = [0.0] * nbins
+    for pk in audio_peaks:
+        try:
+            ps = float(pk.get("start", pk.get("time", 0.0)) or 0.0)
+            pe = float(pk.get("end", ps) or ps)
+            if pe <= ps:
+                pe = ps + 2.5
+            sc = max(0.0, min(1.0, float(pk.get("score") or 0.0)))
+        except (TypeError, ValueError):
+            continue
+        i0 = max(0, int(ps // BIN_SEC))
+        i1 = min(nbins - 1, int(pe // BIN_SEC))
+        for bi in range(i0, i1 + 1):
+            bins_audio[bi] = max(bins_audio[bi], sc)
     for i in range(nbins):
-        bins_score[i] = bins_msgs[i] * 1.0 + len(bins_users[i]) * 1.5 + bins_bonus[i]
+        bins_score[i] = (
+            bins_msgs[i] * 1.0 + len(bins_users[i]) * 1.5 + bins_bonus[i]
+            + 12.0 * bins_audio[i]
+        )
 
     pen_donations = donations
     if donation_mode == "cut" and keep_interesting:
@@ -675,10 +697,12 @@ def find_long_windows(
     active_prefix = [0]
     greet_prefix = [0]
     text_prefix = [0]
+    laugh_prefix = [0]
     for i in range(nbins):
         active_prefix.append(active_prefix[-1] + (1 if bins_msgs[i] > 0 else 0))
         greet_prefix.append(greet_prefix[-1] + bins_greet[i])
         text_prefix.append(text_prefix[-1] + bins_text[i])
+        laugh_prefix.append(laugh_prefix[-1] + bins_laugh[i])
 
     def score_slice(a: float, b: float) -> float:
         i0 = max(0, int(a // BIN_SEC))
@@ -722,9 +746,29 @@ def find_long_windows(
             )
             if greeting:
                 score -= max(500.0, abs(total) * 1.5 + 100.0)
+            audio_slice = bins_audio[i0:i1]
+            audio_hits = sum(1 for x in audio_slice if x > 0.05)
+            audio_peak = max(audio_slice, default=0.0)
+            laugh_count = (laugh_prefix[i1] - laugh_prefix[i0]) if i1 > i0 else 0
+            # Событие важнее ровного окна: если внутри есть выраженный пик,
+            # слегка предпочитаем окна, где пик стоит на 25–58% длины
+            # (успевает завязка до реакции и развязка после).
+            peak_pos = 0.5
+            if i1 > i0 and total_bins > 0:
+                peak_idx = max(range(i0, i1), key=lambda bi: bins_score[bi])
+                peak_pos = ((peak_idx + 0.5) * BIN_SEC - s) / max(1.0, e - s)
+                peak_val = bins_score[peak_idx]
+                avg_val = total / float(total_bins)
+                if peak_val > avg_val * 1.15 and not greeting:
+                    if peak_pos < 0.15 or peak_pos > 0.85:
+                        score *= 0.90
+                    elif 0.25 <= peak_pos <= 0.58:
+                        score *= 1.04
             out.append({
                 "start": s, "end": e, "score": score, "raw_score": total,
                 "coverage": coverage, "greeting": greeting,
+                "audio_hits": audio_hits, "audio_peak": round(float(audio_peak), 3),
+                "laugh_count": laugh_count, "peak_pos": round(float(peak_pos), 3),
             })
         return out
 
@@ -839,6 +883,10 @@ def find_long_windows(
         ]
         if auto_length:
             reasons.append(f"авто-длина окна: ~{target / 60.0:.0f} мин")
+        if cand.get("audio_hits"):
+            reasons.append(f"звуковые реакции/смех: {cand['audio_hits']} участк.")
+        if cand.get("laugh_count", 0) >= 3:
+            reasons.append(f"смех в чате: {cand['laugh_count']} сообщ.")
         dons = [dict(d) for d in donations if start - 1.0 <= d["t"] <= end]
         if dons:
             if donation_mode == "cut":

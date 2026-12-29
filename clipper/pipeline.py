@@ -751,8 +751,14 @@ def process_media(
     cleanup_info = None
     if ctx.get("long_mode") and settings.get("long_cleanup", True) and not draft_keep:
         try:
+            try:
+                cleanup_silences = audio_events.detect_silences(raw_path, log=log)
+            except Exception as exc:  # noqa: BLE001
+                log(f"Проверка тишины для чистки не удалась ({exc}) — паузы не режу", "debug")
+                cleanup_silences = []
             cleaned_keep, cleanup_info = long_edits.plan_long_cleanup(
                 words, keep, duration, min_final=MIN_LONG_SECONDS,
+                silence_ranges=cleanup_silences,
             )
             if cleanup_info and cleanup_info.get("removed_sec", 0.0) > 0.5:
                 keep = cleaned_keep
@@ -1098,6 +1104,7 @@ def process_media(
         "source_url": ctx.get("source_url") or "",
         "title": title,
         "title_variants": list(bundle.get("title_variants") or [title]),
+        "cover_title": bundle.get("cover_title") or "",
         "chapters": chapters_list,
         "highlights": highlights,
         "features": selection_features,

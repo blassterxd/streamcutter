@@ -2818,9 +2818,9 @@ class CoverCompositionV2Tests(unittest.TestCase):
             "wpm": 112, "words_count": 1400,
             "transcript": "10 миллионов рублей рассчитывается за квартиру. У тебя была студия 20 квадратных метров за 20 миллионов.",
         }, pf)
-        self.assertTrue(story["title"].startswith("LAGODA1337 РАССКАЗАЛ:"), story["title"])
-        self.assertIn("10 миллионов", story["title"])
-        self.assertTrue(story["title_variants"])
+        self.assertTrue(story["title"].startswith("«10 миллионов"), story["title"])
+        self.assertIn("lagoda1337", story["title"])
+        self.assertTrue(any("РАССКАЗАЛ" in v for v in story["title_variants"]), story["title_variants"])
         self.assertNotIn("История со стрима", story["title"])
 
 
@@ -2873,6 +2873,105 @@ class LongSubtitlesUiTests(unittest.TestCase):
         self.assertIn("function applyModeSubtitlesDefault()", js)
         self.assertIn('if (state.mode === "long")', js)
         self.assertIn('state.mode === "long" ? false : !!s.subtitles_enabled', js)
+
+
+class UpgradeFromClaudeTests(unittest.TestCase):
+    def test_wrap_never_leaves_preposition_at_line_end(self):
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+        except ImportError:
+            self.skipTest("Pillow не установлен")
+        from clipper import thumbnails
+
+        font_path = thumbnails._find_font(thumbnails._TITLE_FONT_FILES)
+        font = ImageFont.truetype(font_path, 56)
+        draw = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+        full_width = draw.textlength("ЗАЙДИ В ДОМ", font=font)
+        # Ширина, при которой «ЗАЙДИ В» уже влезает, а целиком строка — нет.
+        width = full_width * 0.78
+        lines = thumbnails._wrap_text(draw, "ЗАЙДИ В ДОМ", font, width)
+        self.assertEqual(len(lines), 2)
+        self.assertFalse(lines[0].lower().split()[-1] in thumbnails._LINE_TAIL_STOPWORDS, lines)
+
+    def test_block_digest_preserves_middle_climax(self):
+        from clipper import titles
+
+        filler = "Обычная речь про игру и планы на вечер, без важных событий. " * 150
+        climax = " И тут он внезапно признался: 777 тысяч рублей ушли на студию! "
+        text = filler + climax + filler
+        digest = titles._sample_transcript(text, limit=5200)
+        self.assertLessEqual(len(digest), 5200)
+        self.assertIn("777", digest)
+        self.assertIn("студию", digest)
+
+    def test_title_fact_check_rejects_invented_amount(self):
+        from clipper import titles
+
+        transcript = "У тебя была студия за 20 тысяч рублей, а он говорит про 10 миллионов."
+        self.assertTrue(titles._title_facts_supported("10 миллионов рублей — стример", transcript))
+        self.assertFalse(titles._title_facts_supported("1 миллиард рублей — стример", transcript))
+        self.assertTrue(titles._title_facts_supported("Скандальный разговор без цифр", transcript))
+        # Цифра в имени канала не считается выдуманным фактом.
+        self.assertTrue(titles._title_facts_supported("5OPKA СМОТРИТ: разговор", transcript, "5opka"))
+
+    def test_long_window_audio_peaks_and_chat_laughter_are_used(self):
+        from clipper import chat_analyzer
+
+        msgs = []
+        for base in (0.0, 600.0):
+            for i in range(0, 480, 2):
+                msgs.append({"t": base + i, "user": f"u{i % 20}", "text": "обсуждаем", "emotes": 0})
+        msgs.sort(key=lambda m: m["t"])
+        res = chat_analyzer.find_long_windows(
+            msgs, 1200.0,
+            {"long_minutes": 8, "long_count": 1, "donation_mode": "keep",
+             "audio_peaks": [{"start": 820.0, "end": 830.0, "score": 1.0}]},
+        )
+        moments = res["moments"]
+        self.assertEqual(len(moments), 1)
+        # Окно с громкой реакцией должно выиграть у равного по чату.
+        self.assertLessEqual(moments[0]["start"], 600.0)
+        self.assertGreaterEqual(moments[0]["start"], 100.0)
+        self.assertTrue(any("звуков" in r for r in moments[0]["reasons"]), moments[0]["reasons"])
+
+    def test_long_reference_eval_uses_chat_windows(self):
+        from clipper import eval_selection
+
+        msgs = [
+            {"t": float(i), "user": f"u{i % 20}", "text": "обсуждаем", "emotes": 0}
+            for i in range(0, 480, 2)
+        ]
+        res = eval_selection.evaluate_set({
+            "name": "longref", "kind": "long", "duration": 480.0,
+            "expected": [[0.0, 480.0]], "messages": msgs,
+            "options": {"long_minutes": 8, "long_count": 1, "donation_mode": "keep"},
+        })
+        self.assertEqual(res["words_source"], "long_chat")
+        self.assertGreaterEqual(res["recall"], 0.9)
+        self.assertTrue(res["predicted"])
+
+    def test_long_cleanup_does_not_cut_audio_without_real_silence(self):
+        from clipper import long_edits
+
+        words = []
+        for start in (0.0, 10.0, 20.0, 400.0):
+            for i in range(20):
+                words.append({"start": start + i * 0.4, "end": start + i * 0.4 + 0.3, "word": "речь"})
+        keep = [(0.0, 1000.0)]
+        # Игровой звук без тишины: разрыв между словами резать нельзя.
+        same, info = long_edits.plan_long_cleanup(
+            words, keep, 1000.0, min_final=480.0, silence_ranges=[],
+        )
+        self.assertEqual(info["silences"], 0)
+        self.assertEqual(info["removed_sec"], 0.0)
+        self.assertEqual(same, keep)
+        # А если это подтверждённая тишина — разрыв можно вырезать.
+        cut, info2 = long_edits.plan_long_cleanup(
+            words, keep, 1000.0, min_final=480.0,
+            silence_ranges=[(30.0, 390.0)],
+        )
+        self.assertGreaterEqual(info2["silences"], 1)
+        self.assertGreater(info2["removed_sec"], 100.0)
 
 
 if __name__ == "__main__":

@@ -60,6 +60,7 @@ def plan_long_cleanup(
     keep: Sequence[Tuple[float, float]],
     duration: float,
     min_final: float = MIN_LONG_SECONDS,
+    silence_ranges: Optional[Sequence[Tuple[float, float]]] = None,
 ) -> Tuple[List[Tuple[float, float]], dict]:
     """Возвращает новые keep-диапазоны без рекламы, длинных пауз и «воды».
 
@@ -98,6 +99,15 @@ def plan_long_cleanup(
         for prev, nxt in zip(ws, ws[1:]):
             gap = nxt[0] - prev[1]
             if gap >= 3.2:
+                if silence_ranges is not None:
+                    # Режем разрыв только если там действительно тишина, а не
+                    # звук игры/смотримое видео без речи (иначе теряется контекст).
+                    lo, hi = prev[1] + 0.35, nxt[0] - 0.35
+                    if hi <= lo:
+                        continue
+                    silence_ov = _overlap_len(lo, hi, silence_ranges)
+                    if silence_ov < max(1.5, gap * 0.6):
+                        continue
                 add_cut(prev[1] + 0.35, nxt[0] - 0.35, 1, "silences")
 
         for b in blocks:
