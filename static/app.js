@@ -134,13 +134,28 @@
     $$(".mode-card").forEach((card) => card.classList.toggle("selected", card.dataset.mode === state.mode));
     // При смене режима пересчитываем видимость полей формы:
     // для длинных видео общий счётчик клипов скрыт — есть свой «Количество роликов».
+    applyModeSubtitlesDefault();
     updateRunVisibility();
+  }
+
+  function applyModeSubtitlesDefault() {
+    const subsEl = $("#run-subtitles-enabled");
+    if (!subsEl) return;
+    // Для длинных роликов автосубтитры по умолчанию выключены;
+    // пользователь может включить их вручную.
+    if (state.mode === "long") {
+      subsEl.checked = false;
+      return;
+    }
+    subsEl.checked = state.settings ? !!state.settings.subtitles_enabled : true;
   }
 
   function bindModeCards() {
     $$(".mode-card").forEach((card) => {
       card.addEventListener("click", () => {
-        state.mode = card.dataset.mode;
+        const nextMode = card.dataset.mode;
+        if (state.mode === nextMode) return;
+        state.mode = nextMode;
         updateModeFields();
       });
     });
@@ -255,7 +270,7 @@
     $("#run-censor-enabled").checked = !!s.censor_enabled;
     $("#run-cut-pauses").checked = !!s.cut_pauses;
     const subsEl = $("#run-subtitles-enabled");
-    if (subsEl) subsEl.checked = !!s.subtitles_enabled;
+    if (subsEl) subsEl.checked = state.mode === "long" ? false : !!s.subtitles_enabled;
     const keepInt = $("#run-donation-keep-interesting");
     if (keepInt) keepInt.checked = s.donation_keep_interesting !== false;
     const shortsEl = $("#run-shorts");

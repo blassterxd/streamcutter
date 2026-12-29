@@ -2696,5 +2696,14 @@ class StreamStartFilterTests(unittest.TestCase):
         self.assertIn("GreetingWindowRejected", pipe)
 
 
+class LongSubtitlesUiTests(unittest.TestCase):
+    def test_long_mode_disables_auto_subtitles_by_default(self):
+        root = Path(__file__).resolve().parents[1]
+        js = (root / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("function applyModeSubtitlesDefault()", js)
+        self.assertIn('if (state.mode === "long")', js)
+        self.assertIn('state.mode === "long" ? false : !!s.subtitles_enabled', js)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
