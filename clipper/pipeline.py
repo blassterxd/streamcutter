@@ -575,6 +575,7 @@ def process_media(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ctx = dict(ctx or {})
+    long_mode = bool(ctx.get("long_mode"))
     a, b = pct_range
 
     def setp(frac_val: float, stage: Optional[str] = None) -> None:
@@ -870,7 +871,6 @@ def process_media(
 
     # --- заголовок (для длинных роликов — с определением темы) ---
     setp(0.45, "Генерация названия")
-    long_mode = bool(ctx.get("long_mode"))
     wpm = round(len(words) / max(total_dur / 60.0, 0.05), 1) if words else 0.0
     context = {
         "channel": ctx.get("channel") or "",

@@ -2866,6 +2866,15 @@ class ShortsNoCoverTests(unittest.TestCase):
             self.assertEqual(jpgs, [])
 
 
+class PipelineLongModeOrderTests(unittest.TestCase):
+    def test_long_mode_is_defined_before_first_use(self):
+        root = Path(__file__).resolve().parents[1]
+        src = (root / "clipper" / "pipeline.py").read_text(encoding="utf-8")
+        assign = src.index('long_mode = bool(ctx.get("long_mode"))')
+        first_use = src.index('elif long_mode and settings.get("long_zoom"')
+        self.assertLess(assign, first_use)
+
+
 class LongSubtitlesUiTests(unittest.TestCase):
     def test_long_mode_disables_auto_subtitles_by_default(self):
         root = Path(__file__).resolve().parents[1]
@@ -2933,6 +2942,36 @@ class UpgradeFromClaudeTests(unittest.TestCase):
         self.assertLessEqual(moments[0]["start"], 600.0)
         self.assertGreaterEqual(moments[0]["start"], 100.0)
         self.assertTrue(any("звуков" in r for r in moments[0]["reasons"]), moments[0]["reasons"])
+
+    def test_strip_browser_chrome_keeps_bright_game_sky_and_crops_dark_bar(self):
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest("Pillow не установлен")
+        from clipper import thumbnails
+
+        sky = Image.new("RGB", (1280, 720), (105, 170, 235))
+        ImageDraw.Draw(sky).rectangle([0, 0, 1280, 60], fill=(120, 185, 240))
+        self.assertIs(thumbnails._strip_browser_chrome(sky), sky)
+
+        shot = Image.new("RGB", (1280, 720), (190, 90, 60))
+        ImageDraw.Draw(shot).rectangle([0, 0, 1280, 30], fill=(35, 35, 45))
+        cropped = thumbnails._strip_browser_chrome(shot)
+        self.assertIsNot(cropped, shot)
+        self.assertEqual(cropped.size, (1280, 720))
+
+    def test_right_panel_composition(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow не установлен")
+        from clipper import thumbnails
+
+        bg = Image.new("RGB", (1280, 720), (40, 100, 150))
+        out = thumbnails._compose_right_panel(bg.convert("RGBA"), bg)
+        self.assertEqual(out.size, (1280, 720))
+        self.assertEqual(out.mode, "RGBA")
+        self.assertNotEqual(out.getpixel((1100, 360))[:3], bg.getpixel((1100, 360)))
 
     def test_long_reference_eval_uses_chat_windows(self):
         from clipper import eval_selection
