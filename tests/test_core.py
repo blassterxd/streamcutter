@@ -1982,6 +1982,88 @@ class QueueControlsTests(unittest.TestCase):
             self.assertEqual(r.get_json()["priority"], 1)
 
 
+class CancelBehaviorTests(unittest.TestCase):
+    def test_cancel_queued_job_is_immediate_and_not_executed(self):
+        import threading
+        import time
+        from clipper.jobs import JobManager
+
+        jm = JobManager()
+        started = threading.Event()
+        release = threading.Event()
+        ran = []
+
+        def blocker(job):
+            started.set()
+            release.wait(3.0)
+            return []
+
+        def next_runner(job):
+            ran.append("next")
+            return []
+
+        first = jm.create("a", {}, blocker)
+        self.assertTrue(started.wait(2.0))
+        queued = jm.create("b", {}, next_runner)
+        time.sleep(0.05)
+        self.assertEqual(queued.status, "queued")
+        self.assertTrue(jm.cancel(queued.id))
+        self.assertEqual(queued.status, "cancelled")
+        self.assertEqual(queued.stage, "Отменено")
+        self.assertIsNotNone(queued.finished_at)
+        release.set()
+        deadline = time.time() + 3.0
+        while time.time() < deadline and first.status != "done":
+            time.sleep(0.02)
+        self.assertEqual(first.status, "done")
+        self.assertNotIn("next", ran)
+
+    def test_cancel_running_job_releases_worker_for_next(self):
+        import threading
+        import time
+        from clipper.jobs import JobManager
+
+        jm = JobManager()
+        started = threading.Event()
+
+        def long_runner(job):
+            started.set()
+            while not job.cancelled:
+                job.wait_if_paused()
+                time.sleep(0.02)
+            raise RuntimeError("cancelled")
+
+        first = jm.create("a", {}, long_runner)
+        self.assertTrue(started.wait(2.0))
+        nxt = jm.create("b", {}, lambda job: [])
+        time.sleep(0.05)
+        self.assertEqual(nxt.status, "queued")
+        self.assertTrue(jm.cancel(first.id))
+        self.assertEqual(first.stage, "Отмена запрошена…")
+        deadline = time.time() + 3.0
+        while time.time() < deadline and (first.status != "cancelled" or nxt.status != "done"):
+            time.sleep(0.02)
+        self.assertEqual(first.status, "cancelled")
+        self.assertEqual(nxt.status, "done")
+
+    def test_pause_point_and_editor_run_abort_on_cancel(self):
+        import time
+        from clipper import editor, pipeline
+        from clipper.jobs import Job
+
+        job = Job("a", {})
+        job.cancel()
+        with self.assertRaises(pipeline.JobCancelled):
+            pipeline._pause_point(job)
+        t0 = time.time()
+        with self.assertRaises(RuntimeError):
+            editor._run(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                timeout=10, cancel_cb=lambda: True,
+            )
+        self.assertLess(time.time() - t0, 3.0)
+
+
 class VodCacheLimitTests(unittest.TestCase):
     def test_prunes_oldest_cache_files_over_limit(self):
         import os

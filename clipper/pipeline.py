@@ -45,6 +45,10 @@ class LowSpeechRejected(Exception):
     """В окне почти нет речи (музыка/заставка) — пропускаем без рендера."""
 
 
+class JobCancelled(PipelineError):
+    """Задачу отменили — прекращаем работу без сохранения результата."""
+
+
 def _greeting_speech_info(
     words: Sequence[dict],
     shift: float,
@@ -76,6 +80,11 @@ def _greeting_speech_info(
         return False, {}
     total = max(float(total_duration or 0.0), a_e)
     return stream_start.is_greeting_window(a_s, a_e, total, words=abs_words)
+
+
+def _ensure_not_cancelled(job) -> None:
+    if getattr(job, "cancelled", False):
+        raise JobCancelled("Задача отменена пользователем")
 
 
 def _low_speech_info(words: Sequence[dict], duration: float, transcript: str = "") -> Tuple[bool, dict]:
@@ -117,13 +126,17 @@ def _low_speech_info(words: Sequence[dict], duration: float, transcript: str = "
 
 
 def _pause_point(job) -> None:
-    """Мягкая пауза между шагами пайплайна (если задача это поддерживает)."""
+    """Мягкая пауза и проверка отмены между шагами пайплайна."""
     try:
         fn = getattr(job, "wait_if_paused", None)
         if callable(fn):
-            fn()
+            if fn() is False:
+                raise JobCancelled("Задача отменена пользователем")
+    except JobCancelled:
+        raise
     except Exception:  # noqa: BLE001
         pass
+    _ensure_not_cancelled(job)
 
 
 def _selection_features(words: Sequence[dict], duration: float, ctx: dict) -> dict:
@@ -703,6 +716,7 @@ def process_media(
         if low_hit:
             raise LowSpeechRejected(low_info)
 
+    _pause_point(job)
     # --- мат в исходном таймлайне ---
     prof_raw: List[Tuple[float, float]] = []
     prof_words: List[str] = []
@@ -918,6 +932,7 @@ def process_media(
             log("Субтитры: нет распознанной речи — пропускаю", "debug")
 
     # --- заголовок (для длинных роликов — с определением темы) ---
+    _pause_point(job)
     setp(0.45, "Генерация названия")
     wpm = round(len(words) / max(total_dur / 60.0, 0.05), 1) if words else 0.0
     context = {
@@ -942,15 +957,18 @@ def process_media(
         "chat_users": ctx.get("chat_users") or 0,
     }
     topic = ""
+    cancel_cb = lambda: bool(getattr(job, "cancelled", False))
     if long_mode:
-        bundle = titles.generate_long_bundle(context, settings, pf, log)
+        bundle = titles.generate_long_bundle(context, settings, pf, log, cancel_cb=cancel_cb)
+        _pause_point(job)
         title = titles.ensure_unique_title(bundle["title"], used_titles)
         record_kind = bundle.get("long_kind") or "topic"
         topic = bundle.get("topic") or ""
         kind_ru = {"story": "история", "reaction": "реакция на видео", "topic": "обсуждение"}.get(record_kind, record_kind)
         log(f"Тема ролика: «{topic or '—'}» (тип: {kind_ru})")
     else:
-        bundle = titles.generate_bundle(context, settings, pf, log)
+        bundle = titles.generate_bundle(context, settings, pf, log, cancel_cb=cancel_cb)
+        _pause_point(job)
         title = titles.ensure_unique_title(bundle["title"], used_titles)
         record_kind = ctx.get("kind") or "chat"
 
@@ -1005,6 +1023,7 @@ def process_media(
 
     # --- рендер ---
     _pause_point(job)
+    _ensure_not_cancelled(job)
     setp(0.55, "Монтаж и формат")
     edited_tmp = workdir / "edited.mp4"
     editor.render_keep_ranges(
@@ -1019,7 +1038,9 @@ def process_media(
         log=log,
         zoom_times=zoom_times,
         zoom_vertical=zoom_vertical,
+        cancel_cb=lambda: bool(getattr(job, "cancelled", False)),
     )
+    _pause_point(job)
     final_path = _record_path(out_dir, index, title)
 
     # --- цензура звука / сохранение ---
@@ -1038,6 +1059,7 @@ def process_media(
         shutil.copyfile(edited_tmp, final_path)
 
     # --- превью, метаданные, история ---
+    _pause_point(job)
     thumb_path = final_path.with_suffix(".jpg")
     thumb_rel = ""
     if editor.make_thumbnail(final_path, thumb_path, at_sec=min(0.8, max(0.1, total_dur / 3.0))):
@@ -1260,6 +1282,7 @@ def _process_clip_items(job, settings: dict, clips: List[dict], login: str, disp
                 clip["url"], wd,
                 max_height=int(settings.get("max_height") or 1080),
                 log=log,
+                cancel_cb=lambda: bool(job.cancelled),
             )
             created = (clip.get("created_at") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
             out_dir = OUTPUT_DIR / (login or "clips") / "clips" / created
@@ -1495,6 +1518,7 @@ def _run_vod(
                 max_height=int(settings.get("max_height") or 1080),
                 log=log,
                 cache_limit_gb=float(settings.get("vod_cache_limit_gb") or 0.0),
+                cancel_cb=lambda: bool(job.cancelled),
             )
             raw_info = editor.probe_media(raw)
             raw_dur = float(raw_info.get("duration") or (end - start))
@@ -1565,6 +1589,8 @@ def _run_vod(
         except PipelineError:
             raise
         except Exception as e:  # noqa: BLE001
+            if getattr(job, "cancelled", False):
+                raise JobCancelled("Задача отменена пользователем") from e
             errors.append(f"момент {fmt_ts(start)}: {e}")
             log(f"Момент {i + 1} ({fmt_ts(start)}) пропущен: {e}", "error")
         finally:
@@ -1684,6 +1710,7 @@ def _run_long(
                 max_height=int(settings.get("max_height") or 1080),
                 timeout=dl_timeout, log=log,
                 cache_limit_gb=float(settings.get("vod_cache_limit_gb") or 0.0),
+                cancel_cb=lambda: bool(job.cancelled),
             )
             raw_info = editor.probe_media(raw)
             raw_dur = float(raw_info.get("duration") or (dl_end - dl_start))
@@ -1846,6 +1873,7 @@ def _run_long_draft(
                 max_height=int(settings.get("max_height") or 1080),
                 timeout=dl_timeout, log=log,
                 cache_limit_gb=float(settings.get("vod_cache_limit_gb") or 0.0),
+                cancel_cb=lambda: bool(job.cancelled),
             )
             raw_info = editor.probe_media(raw)
             raw_dur = float(raw_info.get("duration") or (dl_end - dl_start))
@@ -1937,7 +1965,8 @@ def _run_long_draft(
                 "transcript": transcript,
             }
             lvl(0.66, f"Черновик {i + 1}/{n}: название")
-            bundle = titles.generate_long_bundle(ctx, settings, pf, log)
+            bundle = titles.generate_long_bundle(ctx, settings, pf, log, cancel_cb=lambda: bool(job.cancelled))
+            _pause_point(job)
             title = bundle["title"]
             frames = []
             for fi, frac in enumerate((0.2, 0.5, 0.8), 1):
@@ -2411,7 +2440,10 @@ def _run_local_draft(job, settings: dict, src: Path, display_name: str, duration
                 "source_url": "",
             }
             try:
-                bundle = titles.generate_long_bundle(ctx, settings, pf, log)
+                bundle = titles.generate_long_bundle(ctx, settings, pf, log, cancel_cb=lambda: bool(job.cancelled))
+                _pause_point(job)
+            except JobCancelled:
+                raise
             except Exception:  # noqa: BLE001
                 bundle = titles.fallback_long_bundle(ctx, pf)
             title = titles.ensure_unique_title(str(bundle.get("title") or f"{stem} — {fmt_ts(cs)}"), used_titles)

@@ -30,15 +30,57 @@ def _log(log: LogFn, msg: str, level: str = "debug") -> None:
             pass
 
 
-def _run(cmd: List[str], timeout: int = 900, cwd: Optional[str] = None) -> subprocess.CompletedProcess:
-    return subprocess.run(
+def _run(cmd: List[str], timeout: int = 900, cwd: Optional[str] = None,
+         cancel_cb: Optional[Callable[[], bool]] = None) -> subprocess.CompletedProcess:
+    if cancel_cb is None:
+        return subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            cwd=cwd,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        timeout=timeout,
         cwd=cwd,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+    deadline = time.time() + max(1.0, float(timeout))
+    while True:
+        if cancel_cb():
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
+            raise RuntimeError("Операция отменена пользователем")
+        try:
+            out, err = proc.communicate(timeout=0.25)
+            return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            if time.time() >= deadline:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.communicate(timeout=2)
+                except Exception:
+                    pass
+                raise subprocess.TimeoutExpired(cmd, timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -257,6 +299,7 @@ def download_vod_section(
     timeout: int = 900,
     log: LogFn = None,
     cache_limit_gb: Optional[float] = None,
+    cancel_cb: Optional[Callable[[], bool]] = None,
 ) -> Path:
     """Скачивает только нужный фрагмент VOD (секунды от начала VOD)."""
     workdir = Path(workdir)
@@ -294,7 +337,7 @@ def download_vod_section(
                     old.unlink()
                 except OSError:
                     pass
-        proc = _run(cmd, timeout=timeout)
+        proc = _run(cmd, timeout=timeout, cancel_cb=cancel_cb)
         path = _find_downloaded(workdir, "raw")
         if proc.returncode == 0 and path is not None:
             break
@@ -323,14 +366,15 @@ def download_vod_section(
     return path
 
 
-def download_clip(url: str, workdir, max_height: int = 1080, timeout: int = 300, log: LogFn = None) -> Path:
+def download_clip(url: str, workdir, max_height: int = 1080, timeout: int = 300, log: LogFn = None,
+                  cancel_cb: Optional[Callable[[], bool]] = None) -> Path:
     """Скачивает готовый Twitch-клип."""
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     out_tmpl = str(workdir / "clip.%(ext)s")
     cmd = _base_ytdlp_cmd(max_height) + ["-o", out_tmpl, url]
     _log(log, f"Скачиваю клип: {url}")
-    proc = _run(cmd, timeout=timeout)
+    proc = _run(cmd, timeout=timeout, cancel_cb=cancel_cb)
     path = _find_downloaded(workdir, "clip")
     if proc.returncode != 0 or path is None:
         err = (proc.stderr or b"").decode("utf-8", "replace").strip()
@@ -681,6 +725,7 @@ def render_keep_ranges(
     zoom_times: Optional[Sequence[float]] = None,
     crop_keyframes: Optional[Sequence[Tuple[float, float]]] = None,
     zoom_vertical: bool = False,
+    cancel_cb: Optional[Callable[[], bool]] = None,
 ) -> None:
     """Вырезает keep_ranges, склеивает их и применяет нужный формат.
 
@@ -830,7 +875,7 @@ def render_keep_ranges(
     cmd += codec_args + ["-movflags", "+faststart", str(output_path)]
     _log(log, f"Рендер: фрагментов {n}, формат {'9:16 ' + (vertical_mode or 'blur') if vertical else 'исходный'}"
               + (", субтитры" if need_subs else ""))
-    proc = _run(cmd, timeout=2400, cwd=run_cwd)
+    proc = _run(cmd, timeout=2400, cwd=run_cwd, cancel_cb=cancel_cb)
     if proc.returncode != 0 or not output_path.is_file():
         err = (proc.stderr or b"").decode("utf-8", "replace").strip()
         raise RuntimeError(f"ffmpeg не смог смонтировать видео: {err[-700:]}")

@@ -266,13 +266,24 @@ class JobManager:
         return [j.summary() for j in jobs]
 
     def cancel(self, job_id: str) -> bool:
-        job = self.get(job_id)
-        if not job:
-            return False
-        job.cancel()
         with self._cond:
+            job = self._jobs.get(job_id)
+            if not job or job.status not in ("queued", "running"):
+                return False
+            job.cancel()
+            if job.status == "queued":
+                # Ожидающую задачу снимаем сразу, не дожидаясь окончания текущей.
+                job.status = "cancelled"
+                job.stage = "Отменено"
+                job.finished_at = time.time()
+                job.paused = False
+                job._resume_event.set()
+                self._pending = [it for it in self._pending if it[0] != job_id]
+                job.log("Задача отменена и убрана из очереди", "warn")
+            else:
+                job.stage = "Отмена запрошена…"
             self._cond.notify_all()
-        return True
+            return True
 
 
 manager = JobManager()

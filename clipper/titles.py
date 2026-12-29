@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import zlib
 from typing import Callable, Dict, List, Optional, Sequence
 
@@ -209,8 +210,11 @@ def build_user_prompt(context: dict) -> str:
     return "\n".join(lines)
 
 
-def _llm_request(settings: dict, system_prompt: str, user_prompt: str) -> dict:
+def _llm_request(settings: dict, system_prompt: str, user_prompt: str,
+                 cancel_cb=None) -> dict:
     """Запрос к OpenAI-совместимому API; возвращает распарсенный JSON-объект."""
+    if cancel_cb is not None and cancel_cb():
+        raise RuntimeError("LLM-запрос отменён")
     cfg = resolve_llm_config(settings, auto=bool(settings.get("llm_autodetect", True)))
     base = cfg["base_url"]
     key = cfg["api_key"]
@@ -232,7 +236,28 @@ def _llm_request(settings: dict, system_prompt: str, user_prompt: str) -> dict:
         "temperature": 0.8,
         "max_tokens": 500,
     }
-    r = requests.post(url, headers=headers, json=payload, timeout=60)
+    if cancel_cb is None:
+        r = requests.post(url, headers=headers, json=payload, timeout=60)
+    else:
+        box = {}
+
+        def _post() -> None:
+            try:
+                box["resp"] = requests.post(url, headers=headers, json=payload, timeout=60)
+            except Exception as exc:  # noqa: BLE001
+                box["err"] = exc
+
+        t = threading.Thread(target=_post, daemon=True, name="llm-request")
+        t.start()
+        while t.is_alive():
+            if cancel_cb():
+                raise RuntimeError("LLM-запрос отменён")
+            t.join(0.2)
+        if "err" in box:
+            raise box["err"]
+        r = box.get("resp")
+        if r is None:
+            raise RuntimeError("пустой ответ LLM")
     if r.status_code >= 400:
         raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
     data = r.json()
@@ -254,8 +279,8 @@ def _llm_request(settings: dict, system_prompt: str, user_prompt: str) -> dict:
     raise RuntimeError("пустой ответ LLM")
 
 
-def _call_llm(context: dict, settings: dict) -> dict:
-    return _llm_request(settings, SYSTEM_PROMPT, build_user_prompt(context))
+def _call_llm(context: dict, settings: dict, cancel_cb=None) -> dict:
+    return _llm_request(settings, SYSTEM_PROMPT, build_user_prompt(context), cancel_cb=cancel_cb)
 
 
 def _pick(options: List[str], context: dict) -> str:
@@ -331,6 +356,7 @@ def generate_bundle(
     settings: dict,
     pf: ProfanityFilter,
     log: LogFn = None,
+    cancel_cb=None,
 ) -> dict:
     """Возвращает {"title", "description", "hashtags", "source"}."""
     def logmsg(msg: str, level: str = "info") -> None:
@@ -342,7 +368,7 @@ def generate_bundle(
 
     if settings.get("llm_enabled"):
         try:
-            raw = _call_llm(context, settings)
+            raw = _call_llm(context, settings, cancel_cb=cancel_cb)
             title = sanitize_title(str(raw.get("title") or ""), pf, 70)
             if title:
                 description = sanitize_description(str(raw.get("description") or ""), pf) or _fallback_description(context)
@@ -963,6 +989,7 @@ def generate_long_bundle(
     settings: dict,
     pf: ProfanityFilter,
     log: LogFn = None,
+    cancel_cb=None,
 ) -> dict:
     """Заголовок/описание/тема для длинного ролика: LLM + офлайн-фолбэк."""
     def logmsg(msg: str, level: str = "info") -> None:
@@ -975,7 +1002,7 @@ def generate_long_bundle(
     fb = fallback_long_bundle(context, pf)
     if settings.get("llm_enabled"):
         try:
-            raw = _llm_request(settings, LONG_SYSTEM_PROMPT, build_long_user_prompt(context))
+            raw = _llm_request(settings, LONG_SYSTEM_PROMPT, build_long_user_prompt(context), cancel_cb=cancel_cb)
             title = sanitize_title(str(raw.get("title") or ""), pf, 70)
             channel_name = str(context.get("channel_display") or context.get("channel") or "")
             if title and not _title_facts_supported(title, str(context.get("transcript") or ""), channel_name):

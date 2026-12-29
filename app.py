@@ -501,7 +501,8 @@ def api_job_cancel(job_id: str):
     job = manager.get(job_id)
     if not job:
         return jsonify({"error": "Задача не найдена"}), 404
-    job.cancel()
+    if not manager.cancel(job_id):
+        return jsonify({"error": "Задача уже завершена"}), 400
     return jsonify({"ok": True})
 
 
