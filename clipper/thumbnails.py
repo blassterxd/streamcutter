@@ -504,9 +504,15 @@ def _interest_score(img) -> float:
     edges = float(ImageStat.Stat(lum.filter(ImageFilter.FIND_EDGES)).mean[0])
     score = sat * 0.42 + contrast * 0.9 + min(edges, 40.0) * 1.1
     if mean_l < 24:
-        score *= 0.55
+        score *= 0.50
+    elif mean_l < 45:
+        score *= 0.68
+    elif mean_l < 68:
+        score *= 0.84
     elif mean_l > 238:
         score *= 0.65
+    if sat > 65.0:
+        score += 6.0
     return score
 
 
@@ -839,6 +845,7 @@ def _extract_streamer_cutout(img, log: LogFn = None, face=None):
     try:
         import cv2
         import numpy as np
+        from PIL import Image
     except Exception:
         return None
     face = face or _pick_corner_face(img)
@@ -847,18 +854,17 @@ def _extract_streamer_cutout(img, log: LogFn = None, face=None):
     session = _get_rembg_session()
     if session is None:
         return None
-    x, y, w, h = face
+    x, y, w, h = [int(v) for v in face]
     # Голова + плечи/верх груди: меньше шансов захватить стол, руки и микрофон.
-    x0 = max(0, int(x - w * 1.05))
-    x1 = min(W, int(x + w + w * 1.35))
-    y0 = max(0, int(y - h * 1.0))
-    y1 = min(H, int(y + h + h * 1.8))
+    x0 = max(0, int(x - w * 1.10))
+    x1 = min(W, int(x + w + w * 1.45))
+    y0 = max(0, int(y - h * 1.05))
+    y1 = min(H, int(y + h + h * 1.9))
     crop = img.convert("RGB").crop((x0, y0, x1, y1))
-    crop, dx0, dy0, dx1, dy1 = _trim_alert_banners(crop)
-    x0 += dx0
-    y0 += dy0
-    x1 -= dx1
-    y1 -= dy1
+    # Апскейл перед rembg заметно улучшает маску на маленькой веб-камере.
+    scale = 2.0 if max(crop.size) < 520 else 1.0
+    if scale > 1.0:
+        crop = crop.resize((int(crop.width * scale), int(crop.height * scale)), Image.LANCZOS)
     try:
         from rembg import remove
         with _REMBG_LOCK:
@@ -876,8 +882,8 @@ def _extract_streamer_cutout(img, log: LogFn = None, face=None):
         if n > 2:
             # Оставляем ТОЛЬКО компоненту с лицом стримера: отключаем отдельные
             # плашки донатов/алертов, которые иначе приклеивались к стикеру.
-            fcx = int(round((x + w / 2.0) - x0))
-            fcy = int(round((y + h / 2.0) - y0))
+            fcx = int(round(((x + w / 2.0) - x0) * scale))
+            fcy = int(round(((y + h / 2.0) - y0) * scale))
             fcx = max(0, min(labels.shape[1] - 1, fcx))
             fcy = max(0, min(labels.shape[0] - 1, fcy))
             main = int(labels[fcy, fcx])
@@ -909,31 +915,58 @@ def _extract_streamer_cutout(img, log: LogFn = None, face=None):
             opaque_ratio = float(np.mean(al > 40))
             border = np.concatenate([al[0, :], al[-1, :], al[:, 0], al[:, -1]])
             border_ratio = float(np.mean(border > 40))
-            if opaque_ratio > 0.70 or (opaque_ratio > 0.62 and border_ratio > 0.45):
+            if opaque_ratio > 0.78 or (opaque_ratio > 0.72 and border_ratio > 0.45):
                 return None
             # Маска должна реально захватывать лицо, а не только фон веб-камеры.
-            fx0 = int((x - x0) - bbox[0] + w * 0.15)
-            fx1 = int((x - x0) - bbox[0] + w * 0.85)
-            fy0 = int((y - y0) - bbox[1] + h * 0.12)
-            fy1 = int((y - y0) - bbox[1] + h * 0.88)
+            fx0 = int(((x - x0) * scale) - bbox[0] + (w * scale) * 0.15)
+            fx1 = int(((x - x0) * scale) - bbox[0] + (w * scale) * 0.85)
+            fy0 = int(((y - y0) * scale) - bbox[1] + (h * scale) * 0.12)
+            fy1 = int(((y - y0) * scale) - bbox[1] + (h * scale) * 0.88)
             fx0, fx1 = max(0, fx0), min(al.shape[1], fx1)
             fy0, fy1 = max(0, fy0), min(al.shape[0], fy1)
             if fx1 > fx0 and fy1 > fy0:
                 face_cov = float(np.mean(al[fy0:fy1, fx0:fx1] > 40))
                 if face_cov < 0.45:
                     return None
-            # В вырезке должно быть само лицо, а не только фон веб-камеры/мебель.
+            # Оставляем голову и плечи в пределах портретной зоны вокруг лица:
+            # так отрезаются донат-алерты, стол и лишние предметы снизу.
+            fl = ((x - x0) * scale) - bbox[0]
+            ft = ((y - y0) * scale) - bbox[1]
+            fw, fh = w * scale, h * scale
+            rx0 = max(0, int(fl - fw * 1.35))
+            rx1 = min(cut.width, int(fl + fw * 2.35))
+            ry0 = max(0, int(ft - fh * 0.8))
+            ry1 = min(cut.height, int(ft + fh * 2.35))
+            if rx1 > rx0 and ry1 > ry0:
+                arr = np.array(cut)
+                rect_mask = np.zeros_like(al)
+                rect_mask[ry0:ry1, rx0:rx1] = 255
+                arr[:, :, 3] = np.minimum(al, rect_mask)
+                cut = Image.fromarray(arr, "RGBA")
+                nb = cut.getbbox()
+                if not nb:
+                    return None
+                cut = cut.crop(nb)
+            # В финальной вырезке должно детектироваться лицо — маски-пустышки отсекаем.
             cascade = _get_face_cascade()
             if cascade is not None:
-                cut_rgb = cut.convert("RGB")
-                cut_arr = np.asarray(cut_rgb)[:, :, ::-1]
+                bg = Image.new("RGB", cut.size, (30, 30, 34))
+                bg.paste(cut, mask=cut.getchannel("A"))
+                cut_arr = np.asarray(bg)[:, :, ::-1]
                 cut_gray = cv2.cvtColor(cut_arr, cv2.COLOR_BGR2GRAY)
                 found = cascade.detectMultiScale(
                     cut_gray, scaleFactor=1.05, minNeighbors=3,
-                    minSize=(20, 20), maxSize=(360, 360),
+                    minSize=(18, 18), maxSize=(520, 520),
                 )
                 if found is None or len(found) == 0:
                     return None
+    except Exception:
+        pass
+    try:
+        # Нижний край стикера: убираем остатки донат-баннеров и стола.
+        keep_h = max(48, int(cut.height * 0.84))
+        if keep_h < cut.height:
+            cut = cut.crop((0, 0, cut.width, keep_h))
     except Exception:
         pass
     return cut, (x0, y0, x1, y1)
@@ -997,10 +1030,10 @@ def _reframe_avoiding_webcam(img, face):
         return img
     cx = x + w / 2.0
     if cx < W * 0.5:
-        cut_x = int(min(W * 0.44, max(W * 0.16, x + w * 2.3 + 14)))
+        cut_x = int(min(W * 0.46, max(W * 0.30, x + w * 3.8 + 20)))
         box = (cut_x, 0, W, H)
     else:
-        cut_x = int(max(W * 0.56, min(W * 0.84, x - w * 1.3 - 14)))
+        cut_x = int(max(W * 0.54, min(W * 0.86, x - w * 2.0 - 20)))
         box = (0, 0, cut_x, H)
     crop = img.crop(box)
     cw, ch = crop.size
@@ -1404,12 +1437,19 @@ def _draw_text_block(
 
 
 def _apply_color_grade(img):
-    from PIL import Image, ImageDraw, ImageEnhance
+    from PIL import ImageEnhance, ImageStat
 
-    img = ImageEnhance.Color(img).enhance(1.32)
-    img = ImageEnhance.Contrast(img).enhance(1.14)
-    img = ImageEnhance.Brightness(img).enhance(1.04)
-    img = ImageEnhance.Sharpness(img).enhance(1.25)
+    img = ImageEnhance.Color(img).enhance(1.38)
+    img = ImageEnhance.Contrast(img).enhance(1.16)
+    img = ImageEnhance.Sharpness(img).enhance(1.30)
+    lum = float(ImageStat.Stat(img.convert("L")).mean[0])
+    # Тёмные ночные сцены подтягиваем, чтобы обложка не выглядела серой;
+    # слишком светлые — слегка приглушаем.
+    if lum < 95.0:
+        factor = min(1.30, 1.0 + (95.0 - lum) / 210.0)
+        img = ImageEnhance.Brightness(img).enhance(factor)
+    elif lum > 210.0:
+        img = ImageEnhance.Brightness(img).enhance(0.90)
     return img
 
 

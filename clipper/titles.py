@@ -776,6 +776,7 @@ def fallback_long_bundle(context: dict, pf: ProfanityFilter) -> dict:
         if t and t.casefold() not in {x.casefold() for x in items}:
             items.append(t)
 
+    short_cover = make_cover_title(source_title or phrase or topic, pf, max_chars=30)
     variants: List[str] = []
     if kind == "reaction":
         subject = source_title or phrase or topic
@@ -801,10 +802,15 @@ def fallback_long_bundle(context: dict, pf: ProfanityFilter) -> dict:
         if subject and _looks_like_quote(subject):
             title = fit(f"«{subject}» — {channel}")
         elif subject:
-            title = fit(f"{ch_up} {verb}: {subject}")
+            core = subject
+            if short_cover and (len(subject) > 38 or len(subject.split()) > 6):
+                core = short_cover
+            title = fit(f"{ch_up} {verb}: {core}")
         else:
             title = fit(f"{ch_up}: нарезка со стрима")
         add_variant(variants, title)
+        if subject and title and subject.casefold() not in title.casefold():
+            add_variant(variants, f"{ch_up} {verb}: {subject}")
         for alt in top_headlines[1:]:
             if len(variants) >= 3:
                 break
@@ -837,7 +843,7 @@ def fallback_long_bundle(context: dict, pf: ProfanityFilter) -> dict:
     if extra not in hashtags:
         hashtags = (hashtags[:4] + [extra])
     cover_src = source_title or phrase or topic or title
-    cover_title = make_cover_title(cover_src, pf, max_chars=30) or make_cover_title(title, pf, max_chars=30)
+    cover_title = short_cover or make_cover_title(cover_src, pf, max_chars=30) or make_cover_title(title, pf, max_chars=30)
     return {
         "title": title, "title_variants": variants[:3],
         "cover_title": cover_title,
